@@ -25,6 +25,7 @@
 		A10001130000000000000001 /* SettingsAndMainViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10002130000000000000001 /* SettingsAndMainViews.swift */; };
 		A10001140000000000000001 /* ThemeAndComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10002140000000000000001 /* ThemeAndComponents.swift */; };
 		A10001160000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10002160000000000000001 /* Assets.xcassets */; };
+		AA0011160000000000000001 = {isa = PBXBuildFile; fileRef = AA0021160000000000000001; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -48,6 +49,7 @@
 		A10002120000000000000001 /* SearchAndLibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchAndLibraryViews.swift; sourceTree = "<group>"; };
 		A10002130000000000000001 /* SettingsAndMainViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsAndMainViews.swift; sourceTree = "<group>"; };
 		A10002140000000000000001 /* ThemeAndComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeAndComponents.swift; sourceTree = "<group>"; };
+		AA0021160000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Resources/MyGoTypeScript.js; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -99,6 +101,7 @@
 				A10002050000000000000001 /* MusicModels.swift */,
 				A10002060000000000000001 /* PlayerEngine.swift */,
 				A10002070000000000000001 /* PluginEngine.swift */,
+				AA0021160000000000000001 /* MyGoTypeScript.js */, 
 				A10002080000000000000001 /* PluginInstaller.swift */,
 				A10002090000000000000001 /* StageMath.swift */,
 				A10002170000000000000001 /* StageVisualizerEngine.swift */,
@@ -182,6 +185,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10001160000000000000001 /* Assets.xcassets in Resources */,
+				AA0011160000000000000001 /* MyGoTypeScript.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -235,7 +239,7 @@
 					"@executable_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.24.8;
+				MARKETING_VERSION = 0.1.24.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.egoist.mygomusic.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -269,7 +273,7 @@
 					"@executable_path/Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.1.24.8;
+				MARKETING_VERSION = 0.1.24.9;
 				PRODUCT_BUNDLE_IDENTIFIER = com.egoist.mygomusic.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

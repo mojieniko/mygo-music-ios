@@ -223,6 +223,11 @@ public final class ArtworkImageLoader: ObservableObject {
         return c
     }()
 
+    /// 强引用近期封面缓存（最多保留最近 12 张高清图，免疫 iOS NSCache 在内存波动/切后台时的静默驱逐，保证转场浮层永不丢图）
+    private static var recentStrongImages: [String: (pixelSize: Int, image: PlatformImage)] = [:]
+    private static var recentStrongOrder: [String] = []
+    private static let recentStrongLimit = 12
+
     private static let dominantColorCache: NSCache<NSString, BackdropRGBBox> = {
         let c = NSCache<NSString, BackdropRGBBox>()
         c.countLimit = 250
@@ -262,9 +267,9 @@ public final class ArtworkImageLoader: ObservableObject {
         return "\(resolvedURL)|\(decodeLimit)"
     }
 
-    /// 从已解码内存缓存中零延迟同步获取 SwiftUI Image（避免主线程解码或列表滚动回弹闪烁）
+    /// 从已解码内存缓存中零延迟同步获取 SwiftUI Image（避免主线程磁盘 I/O 或列表滚动掉帧）
     public static func cachedSwiftUIImage(rawURLString: String?, pixelSize: Int) -> Image? {
-        guard let cached = cachedPlatformImage(rawURLString: rawURLString, pixelSize: pixelSize) else {
+        guard let cached = memoryImage(rawURLString: rawURLString, pixelSize: pixelSize) else {
             return nil
         }
         #if canImport(UIKit)
@@ -274,15 +279,56 @@ public final class ArtworkImageLoader: ObservableObject {
         #endif
     }
 
-    /// 零延迟同步获取已解码平台原生图像（支持灵动岛与锁屏控制中心即时复用既有缓存封面）
-    public static func cachedPlatformImage(rawURLString: String?, pixelSize: Int) -> PlatformImage? {
+    /// 记录近期已解码封面到强引用 LRU（同一 URL 优先保留更高分辨率版本）
+    private static func rememberRecentStrongImage(_ image: PlatformImage, rawURLString: String?, pixelSize: Int) {
+        guard let rawURLString, !rawURLString.isEmpty else { return }
+        if let existing = recentStrongImages[rawURLString] {
+            if pixelSize >= existing.pixelSize {
+                recentStrongImages[rawURLString] = (pixelSize, image)
+            }
+        } else {
+            recentStrongImages[rawURLString] = (pixelSize, image)
+        }
+        if let idx = recentStrongOrder.firstIndex(of: rawURLString) {
+            recentStrongOrder.remove(at: idx)
+        }
+        recentStrongOrder.append(rawURLString)
+        while recentStrongOrder.count > recentStrongLimit {
+            let evicted = recentStrongOrder.removeFirst()
+            recentStrongImages.removeValue(forKey: evicted)
+        }
+    }
+
+    /// 动画关键路径只访问已解码内存，不回退到磁盘。
+    static func memoryImage(rawURLString: String?, pixelSize: Int) -> PlatformImage? {
         guard let rawURLString, !rawURLString.isEmpty else { return nil }
-        let candidates = [pixelSize, 600, 480, 200, 120]
+        let candidates = [pixelSize, 960, 600, 480, 200, 160, 120]
         var seen = Set<Int>()
         for px in candidates where seen.insert(px).inserted {
             if let key = cacheKey(rawURLString: rawURLString, pixelSize: px),
                let cached = decodedCache.object(forKey: key as NSString) {
+                rememberRecentStrongImage(cached, rawURLString: rawURLString, pixelSize: px)
                 return cached
+            }
+        }
+        return recentStrongImages[rawURLString]?.image
+    }
+
+    public static func cachedPlatformImage(rawURLString: String?, pixelSize: Int) -> PlatformImage? {
+        if let image = memoryImage(rawURLString: rawURLString, pixelSize: pixelSize) { return image }
+        guard let rawURLString, !rawURLString.isEmpty else { return nil }
+        let candidates = [pixelSize, 960, 600, 480, 200, 160, 120]
+        var seen = Set<Int>()
+        for px in candidates where seen.insert(px).inserted {
+            if let key = cacheKey(rawURLString: rawURLString, pixelSize: px) {
+                let diskURL = diskFileURL(forKey: key)
+                if let data = try? Data(contentsOf: diskURL), !data.isEmpty,
+                   let img = PlatformImage(data: data) {
+                    let cost = platformImageMemoryCost(img)
+                    decodedCache.setObject(img, forKey: key as NSString, cost: cost)
+                    rememberRecentStrongImage(img, rawURLString: rawURLString, pixelSize: px)
+                    return img
+                }
             }
         }
         return nil
@@ -299,6 +345,8 @@ public final class ArtworkImageLoader: ObservableObject {
     /// 清空全部内存解码缓存（供单元测试或内存警告清理）
     public static func clearMemoryCache() {
         decodedCache.removeAllObjects()
+        recentStrongImages.removeAll()
+        recentStrongOrder.removeAll()
         dominantColorCache.removeAllObjects()
     }
 
@@ -352,6 +400,7 @@ public final class ArtworkImageLoader: ObservableObject {
 
         // 1. 最快同步路径：直接命中已解码内存位图（零 I/O、零解码、零 Task 挂起）
         if let cachedPlatform = Self.decodedCache.object(forKey: cacheKey) {
+            Self.rememberRecentStrongImage(cachedPlatform, rawURLString: rawURLString, pixelSize: pixelSize)
             let swiftImg: Image = {
                 #if canImport(UIKit)
                 return Image(uiImage: cachedPlatform)
@@ -434,6 +483,7 @@ public final class ArtworkImageLoader: ObservableObject {
 
         let byteCost = Self.platformImageMemoryCost(result.platformImage)
         Self.decodedCache.setObject(result.platformImage, forKey: cacheKey, cost: byteCost)
+        Self.rememberRecentStrongImage(result.platformImage, rawURLString: rawURLString, pixelSize: pixelSize)
         self.loadedCacheKey = keyString
         self.image = result.swiftUIImage
 
@@ -3637,8 +3687,10 @@ public struct MyGoMarqueeText: View {
     @ViewBuilder
     private func edgeFadeMask(width: CGFloat, leftFade: CGFloat, rightFade: CGFloat) -> some View {
         let safeWidth = max(width, 1)
-        let leftStop = min(0.25, max(0, leftFade / safeWidth))
-        let rightStop = max(0.75, min(1.0, 1.0 - rightFade / safeWidth))
+        let visualLeft = leftFade > 0.25 ? min(safeWidth * 0.22, max(18, leftFade * 1.85)) : 0
+        let visualRight = rightFade > 0.25 ? min(safeWidth * 0.24, max(22, rightFade * 1.6)) : 0
+        let leftStop = min(0.25, max(0, visualLeft / safeWidth))
+        let rightStop = max(0.75, min(1.0, 1.0 - visualRight / safeWidth))
         LinearGradient(
             stops: [
                 .init(color: leftStop > 0.002 ? .clear : .black, location: 0),

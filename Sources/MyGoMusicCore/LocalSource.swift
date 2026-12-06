@@ -52,6 +52,7 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
     private var orderedArtists: [Artist] = []
     private var offlineDownloadsMap: [String: String] = [:]
     private var isScanningFlag = false
+    private let metadataLock = NSLock()
     private var scanGeneration: Int = 0
     private var activeScanTask: Task<Void, Never>?
 
@@ -104,13 +105,7 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
             self.isScanningFlag = true
             lock.unlock()
         }
-        let task = Task.detached(priority: eagerSyncScan ? .utility : .userInitiated) { [weak self] in
-            guard let self else { return }
-            await self.rescanAsync()
-        }
-        lock.lock()
-        self.activeScanTask = task
-        lock.unlock()
+        scheduleRescan(priority: eagerSyncScan ? .utility : .userInitiated)
     }
 
     // MARK: - 线程安全锁辅助方法
@@ -205,9 +200,10 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
                     continue
                 }
 
-                let lrcSource = source.deletingPathExtension().appendingPathExtension("lrc")
-                if fm.fileExists(atPath: lrcSource.path) {
-                    let lrcDestination = destination.deletingPathExtension().appendingPathExtension("lrc")
+                for ext in ["lrc", "translation.lrc"] {
+                    let lrcSource = source.deletingPathExtension().appendingPathExtension(ext)
+                    guard fm.fileExists(atPath: lrcSource.path) else { continue }
+                    let lrcDestination = destination.deletingPathExtension().appendingPathExtension(ext)
                     let lrcStaging = defaultMusicFolder.appendingPathComponent(".import-\(UUID().uuidString)")
                     do {
                         try fm.copyItem(at: lrcSource, to: lrcStaging)
@@ -292,6 +288,7 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         tempAudioURL: URL,
         fileExtension: String,
         lrcText: String?,
+        translation: String? = nil,
         coverData: Data?
     ) throws -> URL {
         let fm = FileManager.default
@@ -313,9 +310,19 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
             throw error
         }
 
+        let base = destURL.deletingPathExtension()
         if let lrcText, !lrcText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let lrcURL = destURL.deletingPathExtension().appendingPathExtension("lrc")
-            try? Data(lrcText.utf8).write(to: lrcURL, options: .atomic)
+            let originalURL = base.appendingPathExtension("lrc")
+            do {
+                try Data(lrcText.utf8).write(to: originalURL, options: .atomic)
+                if let translation, !translation.isEmpty {
+                    try Data(translation.utf8).write(to: base.appendingPathExtension("translation.lrc"), options: .atomic)
+                }
+            } catch {
+                try? fm.removeItem(at: originalURL)
+                try? fm.removeItem(at: destURL)
+                throw error
+            }
         }
 
         let canonicalPath = destURL.standardizedFileURL.path
@@ -353,14 +360,13 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
             // 若此前存在同 key 的旧离线文件，先替换登记
             offlineDownloadsMap[track.compositeKey] = canonicalPath
             saveOfflineDownloadsLocked()
-
-            var cache = loadMetadataCache()
+        }
+        changeMetadataCache { cache in
             cache[canonicalPath] = CachedMetadataEntry(
                 modTime: mtime,
                 fileSize: fsize,
                 track: storedTrack
             )
-            saveMetadataCache(cache)
         }
 
         rescan()
@@ -383,11 +389,10 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         let lrcURL = audioURL.deletingPathExtension().appendingPathExtension("lrc")
         try? fm.removeItem(at: audioURL)
         try? fm.removeItem(at: lrcURL)
+        try? fm.removeItem(at: audioURL.deletingPathExtension().appendingPathExtension("translation.lrc"))
 
-        withLock {
-            var cache = loadMetadataCache()
+        changeMetadataCache { cache in
             cache.removeValue(forKey: removedPath)
-            saveMetadataCache(cache)
         }
         rescan()
     }
@@ -404,14 +409,22 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
     private func uniqueImportURL(for filename: String) -> URL {
         let fileManager = FileManager.default
         let initial = defaultMusicFolder.appendingPathComponent(filename)
-        guard fileManager.fileExists(atPath: initial.path) else { return initial }
+        // 同名不同音频格式也不能共用歌词，否则删除其中一首会带走另一首的翻译。
+        func available(_ audio: URL) -> Bool {
+            let stem = audio.deletingPathExtension()
+            return !fileManager.fileExists(atPath: audio.path) &&
+                !Self.supportedExtensions.union(["lrc", "translation.lrc"]).contains { ext in
+                    fileManager.fileExists(atPath: stem.appendingPathExtension(ext).path)
+                }
+        }
+        guard !available(initial) else { return initial }
         let base = initial.deletingPathExtension().lastPathComponent
         let ext = initial.pathExtension
         var suffix = 2
         while true {
             let name = ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)"
             let candidate = defaultMusicFolder.appendingPathComponent(name)
-            if !fileManager.fileExists(atPath: candidate.path) { return candidate }
+            if available(candidate) { return candidate }
             suffix += 1
         }
     }
@@ -426,24 +439,44 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
     public func rescan() {
         rebuildCatalogSynchronously()
         onChange?()
-        let task = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            await self.rescanAsync()
-        }
-        lock.lock()
-        activeScanTask?.cancel()
-        activeScanTask = task
-        lock.unlock()
+        scheduleRescan()
     }
 
-    /// 异步完整扫描所有目录并使用现代 `AVAsset.load` API 提取时长、标签与内嵌封面
-    public func rescanAsync() async {
-        let (gen, scanFolders, coversDir) = withLock { () -> (Int, [String], URL) in
+    /// 前台恢复只投递请求，沿用旧索引；并发请求由同一个后台任务合并。
+    @discardableResult
+    func scheduleRescan(priority: TaskPriority = .utility) -> Task<Void, Never> {
+        withLock {
             scanGeneration += 1
             isScanningFlag = true
-            return (scanGeneration, lib.folders, dataDir.appendingPathComponent("covers", isDirectory: true))
+            if let activeScanTask { return activeScanTask }
+            let task = Task.detached(priority: priority) { [weak self] in
+                guard let self else { return }
+                while true {
+                    let (generation, folders) = self.withLock { (self.scanGeneration, self.lib.folders) }
+                    await self.scan(folders: folders, generation: generation)
+                    let finished = self.withLock {
+                        guard generation == self.scanGeneration else { return false }
+                        self.activeScanTask = nil
+                        self.isScanningFlag = false
+                        return true
+                    }
+                    if finished {
+                        self.onChange?()
+                        return
+                    }
+                }
+            }
+            activeScanTask = task
+            return task
         }
+    }
 
+    public func rescanAsync() async {
+        await scheduleRescan().value
+    }
+
+    private func scan(folders scanFolders: [String], generation gen: Int) async {
+        let coversDir = dataDir.appendingPathComponent("covers", isDirectory: true)
         let fileURLs = Self.enumerateAudioFiles(in: scanFolders)
         var diskCache = loadMetadataCache()
         var resolvedTracks: [Track] = []
@@ -496,21 +529,21 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         // 清理已从磁盘删除的文件缓存条目
         let currentPathSet = Set(fileURLs.map { $0.standardizedFileURL.path })
         diskCache = diskCache.filter { currentPathSet.contains($0.key) }
-        saveMetadataCache(diskCache)
-
-        let stillCurrent = withLock { gen == scanGeneration }
-        guard stillCurrent else { return }
-
-        applyDiscoveredTracks(resolvedTracks)
-        onChange?()
+        guard withLock({ gen == scanGeneration }) else { return }
+        // 离线下载的元数据优先；过期扫描不能覆盖下载时保存的歌名与封面。
+        metadataLock.withLock {
+            if withLock({ gen == scanGeneration }) { saveMetadataCache(diskCache) }
+        }
+        applyDiscoveredTracks(resolvedTracks, generation: gen)
     }
 
     /// 同步快速构建索引（复用元数据缓存 + 文件名回退，无阻塞 AVAsset 同步 API 调用）
     public func rebuildCatalogSynchronously() {
-        lock.lock()
-        isScanningFlag = true
-        let scanFolders = lib.folders
-        lock.unlock()
+        let (generation, scanFolders) = withLock {
+            scanGeneration += 1
+            isScanningFlag = true
+            return (scanGeneration, lib.folders)
+        }
 
         let fileURLs = Self.enumerateAudioFiles(in: scanFolders)
         let diskCache = loadMetadataCache()
@@ -526,10 +559,11 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
             }
         }
 
-        applyDiscoveredTracks(discoveredTracks)
+        applyDiscoveredTracks(discoveredTracks, generation: generation)
     }
 
-    private func applyDiscoveredTracks(_ tracks: [Track]) {
+    @discardableResult
+    private func applyDiscoveredTracks(_ tracks: [Track], generation: Int) -> Bool {
         let discoveredTracks = tracks.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
@@ -581,14 +615,25 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         }
 
         lock.lock()
+        defer { lock.unlock() }
+        guard generation == scanGeneration else { return false }
         self.tracksByID = byID
         self.orderedTracks = discoveredTracks
         self.albumsByID = albumPages
         self.orderedAlbums = sortedAlbums
         self.artistsByID = artistPages
         self.orderedArtists = sortedArtists
-        self.isScanningFlag = false
-        lock.unlock()
+        self.isScanningFlag = activeScanTask != nil
+        return true
+    }
+
+    private func changeMetadataCache(_ change: (inout [String: CachedMetadataEntry]) -> Void) {
+        metadataLock.withLock {
+            withLock { scanGeneration += 1 }
+            var cache = loadMetadataCache()
+            change(&cache)
+            saveMetadataCache(cache)
+        }
     }
 
     private func loadMetadataCache() -> [String: CachedMetadataEntry] {
@@ -1108,19 +1153,24 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         return String(data: data, encoding: .isoLatin1)
     }
 
+    static func sidecarLyrics(for audioURL: URL) -> RawLyrics? {
+        func read(_ ext: String) -> String? {
+            let url = audioURL.deletingPathExtension().appendingPathExtension(ext)
+            guard let data = try? Data(contentsOf: url), let text = decodeTextWithFallback(data),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+        guard let original = read("lrc") else { return nil }
+        return RawLyrics(lrc: original, translation: read("translation.lrc"))
+    }
+
     public func lyrics(id: String) async throws -> RawLyrics {
         guard let resolvedID = withLock({ resolveTrackIDLocked(id) }) else {
             throw SourceError.unavailable("no track \(id)")
         }
 
         let audioURL = URL(fileURLWithPath: resolvedID)
-        // 1. 优先同名 .lrc（支持 GBK/GB18030/UTF-8/UTF-16 自动编码识别）
-        let lrcURL = audioURL.deletingPathExtension().appendingPathExtension("lrc")
-        if let lrcData = try? Data(contentsOf: lrcURL),
-           let lrcText = Self.decodeTextWithFallback(lrcData),
-           !lrcText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return RawLyrics(lrc: lrcText)
-        }
+        if let lyrics = Self.sidecarLyrics(for: audioURL) { return lyrics }
 
         // 2. 回退读取音频内嵌歌词（ID3 USLT / iTunes ©lyr / FLAC LYRICS）
         let asset = AVURLAsset(url: audioURL)

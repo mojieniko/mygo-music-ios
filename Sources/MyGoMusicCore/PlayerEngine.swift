@@ -493,6 +493,7 @@ public struct SavedPlaybackSession: Codable, Sendable {
     public var currentIndex: Int
     public var positionSeconds: TimeInterval
     public var shuffle: Bool
+    public var order: [Int]?
     public var repeatMode: RepeatMode
 
     public init(
@@ -500,8 +501,10 @@ public struct SavedPlaybackSession: Codable, Sendable {
         currentIndex: Int,
         positionSeconds: TimeInterval,
         shuffle: Bool,
-        repeatMode: RepeatMode
+        repeatMode: RepeatMode,
+        order: [Int]? = nil
     ) {
+        self.order = order
         self.queue = queue
         self.currentIndex = currentIndex
         self.positionSeconds = positionSeconds
@@ -561,7 +564,7 @@ public final class AudioDiskCache: @unchecked Sendable {
             return nil
         }
 
-        if meta.contentLength > 0 && fileSize < meta.contentLength {
+        if meta.contentLength > 0 && fileSize != meta.contentLength {
             // 残留不完整缓存文件直接清理
             try? FileManager.default.removeItem(at: audioURL)
             try? FileManager.default.removeItem(at: mURL)
@@ -776,6 +779,7 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         let requestsAllToEnd: Bool
         let isInfoOnlyProbe: Bool
 
+        var segmentEnd: Int64?
         var statusCode: Int = 200
         var streamStartOffset: Int64 = 0
         var totalContentLength: Int64 = -1
@@ -795,9 +799,9 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         init(loadingRequest: AVAssetResourceLoadingRequest, canCache: Bool) {
             self.loadingRequest = loadingRequest
             if let dataReq = loadingRequest.dataRequest {
-                let reqOffset = dataReq.requestedOffset
+                let reqOffset = max(0, dataReq.requestedOffset)
                 let curOffset = max(reqOffset, dataReq.currentOffset)
-                let reqEnd = reqOffset + Int64(max(0, dataReq.requestedLength))
+                let reqEnd = reqOffset + min(Int64.max - reqOffset, Int64(max(0, dataReq.requestedLength)))
                 self.requestedOffset = curOffset
                 self.requestedLength = max(0, reqEnd - curOffset)
                 self.requestsAllToEnd = dataReq.requestsAllDataToEndOfResource
@@ -1008,16 +1012,10 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
             request.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         }
 
-        let task = session.dataTask(with: request)
-        ctx.lock.lock()
-        ctx.dataTask = task
-        ctx.lock.unlock()
         lock.lock()
-        if isInvalidated {
-            lock.unlock()
-            task.cancel()
-            return false
-        }
+        guard !isInvalidated else { lock.unlock(); return false }
+        let task = session.dataTask(with: request)
+        ctx.dataTask = task
         activeTasks[task.taskIdentifier] = ctx
         lock.unlock()
 
@@ -1095,30 +1093,47 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
             return
         }
 
-        let contentRangeInfo = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-
-        // 若探测流尾返回 416 且偏移 >= 总长度，视作合法 EOF
-        if http.statusCode == 416, let cr = contentRangeInfo, cr.total > 0, ctx.requestedOffset >= cr.total {
-            completionHandler(.cancel)
-            finish(taskID: dataTask.taskIdentifier, error: nil)
-            return
+        let range = ByteRange(http.value(forHTTPHeaderField: "Content-Range"))
+        if http.statusCode == 416 {
+            ctx.lock.lock()
+            let eof = range?.eofLength(offset: ctx.respondedUpToOffset, continuing: ctx.segmentEnd != nil, knownTotal: ctx.totalContentLength)
+            if let eof {
+                ctx.statusCode = 416
+                ctx.totalContentLength = eof
+                ctx.segmentEnd = nil
+                ctx.loadingRequest.contentInformationRequest?.contentLength = eof
+            }
+            ctx.lock.unlock()
+            if eof != nil {
+                completionHandler(.cancel)
+                finish(taskID: dataTask.taskIdentifier, error: nil)
+                return
+            }
         }
-
-        guard (200...299).contains(http.statusCode) else {
+        guard [200, 206].contains(http.statusCode), !Self.isErrorDocument(http) else {
             completionHandler(.cancel)
             finish(taskID: dataTask.taskIdentifier, error: SourceError.message("Audio HTTP \(http.statusCode)"))
             return
         }
 
         let mime = http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType
-        let resolvedType = Self.resolveAudioUTType(streamType: streamTypeHint, responseMIMEType: mime, url: remoteURL)
-        let resolvedExt = Self.preferredFileExtension(streamType: streamTypeHint, responseMIMEType: mime, url: remoteURL)
+        let finalURL = http.url ?? remoteURL
+        let resolvedType = Self.resolveAudioUTType(streamType: streamTypeHint, responseMIMEType: mime, url: finalURL)
+        let resolvedExt = Self.preferredFileExtension(streamType: streamTypeHint, responseMIMEType: mime, url: finalURL)
 
         var streamStart: Int64 = 0
         var totalLen: Int64 = -1
-        if http.statusCode == 206, let cr = contentRangeInfo {
-            streamStart = cr.start
-            totalLen = cr.total
+        var segmentEnd: Int64?
+        if http.statusCode == 206 {
+            guard case let .segment(start, end, total)? = range,
+                  http.value(forHTTPHeaderField: "Content-Length").map({ Int64($0) == end - start + 1 }) ?? true else {
+                completionHandler(.cancel)
+                finish(taskID: dataTask.taskIdentifier, error: URLError(.badServerResponse))
+                return
+            }
+            streamStart = start
+            segmentEnd = end
+            totalLen = total ?? -1
         } else {
             streamStart = 0
             if let lenStr = http.value(forHTTPHeaderField: "Content-Length"), let len = Int64(lenStr), len > 0 {
@@ -1146,6 +1161,18 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
             completionHandler(.cancel)
             return
         }
+        let continued = ctx.segmentEnd != nil
+        if (segmentEnd != nil && streamStart != ctx.respondedUpToOffset) || (continued && segmentEnd == nil) ||
+            (ctx.totalContentLength >= 0 && totalLen >= 0 && totalLen != ctx.totalContentLength) ||
+            (ctx.totalContentLength >= 0 && (segmentEnd ?? -1) >= ctx.totalContentLength) {
+            ctx.lock.unlock()
+            completionHandler(.cancel)
+            finish(taskID: dataTask.taskIdentifier, error: URLError(.badServerResponse))
+            return
+        }
+        if totalLen < 0 { totalLen = ctx.totalContentLength }
+        ctx.segmentEnd = segmentEnd
+        ctx.receivedBytesFromStreamStart = 0
         ctx.statusCode = http.statusCode
         ctx.streamStartOffset = streamStart
         ctx.totalContentLength = totalLen
@@ -1173,16 +1200,17 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         }
 
         // 若从 offset 0 开始读取全量流且允许缓存，则准备临时写入句柄
-        if ctx.shouldWriteCache && streamStart == 0 {
+        if ctx.shouldWriteCache && !continued && streamStart == 0 {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mygo-stream-cache-\(UUID().uuidString).\(resolvedExt)")
             FileManager.default.createFile(atPath: tmp.path, contents: nil)
             if let handle = try? FileHandle(forWritingTo: tmp) {
                 ctx.cacheTempURL = tmp
                 ctx.cacheFileHandle = handle
+            } else {
+                try? FileManager.default.removeItem(at: tmp)
+                ctx.shouldWriteCache = false
             }
-        } else {
-            ctx.shouldWriteCache = false
         }
         ctx.lock.unlock()
 
@@ -1206,12 +1234,24 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         }
 
         let chunkStartOffset = ctx.streamStartOffset + ctx.receivedBytesFromStreamStart
-        let chunkEndOffset = chunkStartOffset + Int64(data.count)
+        let (chunkEndOffset, overflow) = chunkStartOffset.addingReportingOverflow(Int64(data.count))
+        if overflow || ctx.segmentEnd.map({ chunkEndOffset > $0 + 1 }) == true ||
+            (ctx.totalContentLength >= 0 && chunkEndOffset > ctx.totalContentLength) {
+            ctx.lock.unlock()
+            finish(taskID: dataTask.taskIdentifier, error: URLError(.badServerResponse))
+            dataTask.cancel()
+            return
+        }
         ctx.receivedBytesFromStreamStart += Int64(data.count)
 
         if ctx.shouldWriteCache, let handle = ctx.cacheFileHandle {
-            try? handle.write(contentsOf: data)
-            ctx.cacheWrittenBytes += Int64(data.count)
+            do {
+                try handle.write(contentsOf: data)
+                ctx.cacheWrittenBytes += Int64(data.count)
+            } catch {
+                ctx.shouldWriteCache = false
+                cleanupCacheHandleLocked(ctx, removeTemp: true)
+            }
         }
 
         var sliceToRespond: Data?
@@ -1232,7 +1272,8 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
                 ctx.respondedUpToOffset = overlapEnd
             }
 
-            if !ctx.requestsAllToEnd && ctx.requestedLength > 0 && ctx.respondedUpToOffset >= reqUpper {
+            if !ctx.requestsAllToEnd && ctx.requestedLength > 0 && ctx.respondedUpToOffset >= reqUpper,
+               !(ctx.shouldWriteCache && ctx.cacheWrittenBytes == ctx.totalContentLength) {
                 ctx.finishedLoading = true
                 cleanupCacheHandleLocked(ctx, removeTemp: true)
                 shouldFinishNow = true
@@ -1254,12 +1295,41 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // 如果已在 didReceive data 阶段作为有界分块或探测请求完成，则忽略由主动 cancel 引起的回调
-        if let nsErr = error as NSError?, nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+        if error == nil {
             lock.lock()
-            let stillActive = activeTasks[task.taskIdentifier] != nil
+            let ctx = activeTasks[task.taskIdentifier]
             lock.unlock()
-            if !stillActive { return }
+            if let ctx {
+                ctx.lock.lock()
+                if let end = ctx.segmentEnd, !ctx.finishedLoading, !ctx.loadingRequest.isCancelled {
+                    let next = end + 1
+                    guard ctx.receivedBytesFromStreamStart == next - ctx.streamStartOffset else {
+                        ctx.lock.unlock()
+                        finish(taskID: task.taskIdentifier, error: URLError(.networkConnectionLost))
+                        return
+                    }
+                    let upper = ctx.requestsAllToEnd || ctx.requestedLength == 0 ? Int64.max : ctx.requestedOffset + ctx.requestedLength
+                    if next < upper && (ctx.totalContentLength < 0 || next < ctx.totalContentLength),
+                       var request = task.originalRequest, ctx.respondedUpToOffset == next {
+                        let suffix = upper == Int64.max ? "" : String(upper - 1)
+                        request.setValue("bytes=\(next)-\(suffix)", forHTTPHeaderField: "Range")
+                        lock.lock()
+                        guard !isInvalidated, activeTasks.removeValue(forKey: task.taskIdentifier) != nil else {
+                            lock.unlock()
+                            ctx.lock.unlock()
+                            return
+                        }
+                        let follow = session.dataTask(with: request)
+                        activeTasks[follow.taskIdentifier] = ctx
+                        ctx.dataTask = follow
+                        lock.unlock()
+                        ctx.lock.unlock()
+                        follow.resume()
+                        return
+                    }
+                }
+                ctx.lock.unlock()
+            }
         }
         finish(taskID: task.taskIdentifier, error: error)
     }
@@ -1293,9 +1363,9 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         var incompleteError: Error?
 
         ctx.lock.lock()
-        if !ctx.isInfoOnlyProbe, ctx.loadingRequest.dataRequest != nil {
+        if ctx.statusCode != 416, !ctx.isInfoOnlyProbe, ctx.loadingRequest.dataRequest != nil {
             if !ctx.requestsAllToEnd, ctx.requestedLength > 0 {
-                let expectedEnd: Int64 = (ctx.totalContentLength > 0)
+                let expectedEnd: Int64 = (ctx.totalContentLength >= 0)
                     ? min(ctx.requestedOffset + ctx.requestedLength, ctx.totalContentLength)
                     : (ctx.requestedOffset + ctx.requestedLength)
                 if ctx.respondedUpToOffset < expectedEnd {
@@ -1313,8 +1383,8 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
            let cacheKey = cacheKey,
            let diskCache = diskCache,
            ctx.cacheWrittenBytes > 0,
-           (ctx.totalContentLength <= 0 || ctx.cacheWrittenBytes >= ctx.totalContentLength) {
-            try? ctx.cacheFileHandle?.close()
+           (ctx.cacheWrittenBytes == ctx.totalContentLength || (ctx.statusCode == 200 && ctx.totalContentLength < 0)),
+           let handle = ctx.cacheFileHandle, Self.verifiedCacheFile(tmpURL, handle: handle, bytes: ctx.cacheWrittenBytes) {
             ctx.cacheFileHandle = nil
             ctx.cacheTempURL = nil
             cacheReady = (tmpURL, cacheKey, diskCache, ctx.resolvedExtension, ctx.resolvedContentType)
@@ -1362,19 +1432,52 @@ public final class AudioStreamProxy: NSObject, AVAssetResourceLoaderDelegate, UR
         }
     }
 
-    private static func parseContentRange(_ header: String?) -> (start: Int64, total: Int64)? {
-        guard let header else { return nil }
-        // 形如: bytes 0-1023/54321 或 bytes 0-1023/*
-        let lower = header.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lower.hasPrefix("bytes ") else { return nil }
-        let body = String(lower.dropFirst("bytes ".count))
-        let parts = body.split(separator: "/", maxSplits: 1)
-        guard parts.count == 2 else { return nil }
-        let rangePart = parts[0].split(separator: "-")
-        guard let start = Int64(rangePart.first ?? "") else { return nil }
-        let total = Int64(parts[1]) ?? -1
-        return (start, total)
+    enum ByteRange: Equatable {
+        case segment(start: Int64, end: Int64, total: Int64?)
+        case unsatisfied(total: Int64)
+
+        func eofLength(offset: Int64, continuing: Bool, knownTotal: Int64) -> Int64? {
+            guard case let .unsatisfied(total) = self, knownTotal < 0 || knownTotal == total,
+                  continuing ? offset == total : offset >= total else { return nil }
+            return total
+        }
+
+        init?(_ header: String?) {
+            guard let text = header?.lowercased().trimmingCharacters(in: .whitespaces), text.hasPrefix("bytes ") else { return nil }
+            let parts = text.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+            func number(_ token: Substring) -> Int64? {
+                guard !token.isEmpty, token.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                return Int64(token)
+            }
+            guard parts.count == 2 else { return nil }
+            let total = number(parts[1])
+            if parts[0] == "*", let total { self = .unsatisfied(total: total); return }
+            let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+            guard total != nil || parts[1] == "*", bounds.count == 2,
+                  let start = number(bounds[0]), let end = number(bounds[1]),
+                  start <= end, end < (total ?? Int64.max) else { return nil }
+            self = .segment(start: start, end: end, total: total)
+        }
     }
+
+    // 两种缓存入口共用落盘验收。错标为通用二进制的登录页也不能成为音频缓存。
+    static func verifiedCacheFile(_ url: URL, handle: FileHandle, bytes: Int64) -> Bool {
+        do {
+            try handle.close()
+            guard bytes > 0, let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == bytes else { return false }
+            let input = try FileHandle(forReadingFrom: url)
+            defer { try? input.close() }
+            guard let data = try input.read(upToCount: 512), !data.isEmpty else { return false }
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !["<!doctype html", "<html", "{\"", "[{\""].contains(where: text.hasPrefix)
+        } catch { return false }
+    }
+
+    fileprivate static func isErrorDocument(_ response: HTTPURLResponse) -> Bool {
+        let mime = response.mimeType?.lowercased() ?? ""
+        return mime == "text/html" || mime == "application/json" || mime.hasSuffix("+json")
+    }
+
 }
 
 /// 核心播放器引擎（1:1 移植自 internal/player/player.go）
@@ -1470,7 +1573,9 @@ public final class PlayerEngine: ObservableObject {
     private var prefetchedStream: (trackKey: String, quality: String, stream: StreamInfo, fetchedAt: Date)?
     private var prefetchAttemptedKey: String?
     private var radioFeed: (() async -> [Track])? = nil
-    private var isFetchingRadio: Bool = false
+    private(set) var radioFetchTask: Task<Void, Never>?
+    private var currentItemEnded = false
+    private var advanceAfterRadioFetch = false
     private var recordedTrackKey: String? = nil
     private var bandTimer: Timer?
     private var audioBandMeter: AudioBandMeter?
@@ -1585,6 +1690,7 @@ public final class PlayerEngine: ObservableObject {
     /// 开启无限电台模式（对应 PlayRadio）
     public func playRadio(name: String, initialTracks: [Track], feed: @escaping () async -> [Track]) {
         guard !initialTracks.isEmpty else { return }
+        endRadio()
         self.shuffle = false
         self.radioName = name
         self.radioFeed = feed
@@ -1601,7 +1707,9 @@ public final class PlayerEngine: ObservableObject {
     private func endRadio() {
         radioName = nil
         radioFeed = nil
-        isFetchingRadio = false
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
+        advanceAfterRadioFetch = false
     }
 
     /// 播放 / 暂停切换（对应 TogglePlay）
@@ -1615,6 +1723,7 @@ public final class PlayerEngine: ObservableObject {
     }
 
     public func pause() {
+        advanceAfterRadioFetch = false
         if !isSeeking {
             let livePos = livePlaybackPosition()
             if livePos.isFinite && livePos >= 0 {
@@ -1639,6 +1748,7 @@ public final class PlayerEngine: ObservableObject {
 
     public func resume() {
         guard currentTrack != nil else { return }
+        if currentItemEnded { seek(to: 0) }
         ensureAudioSessionActive(isSpokenAudio: currentTrack?.isEpisode == true)
         isPlaying = true
         if let player = avPlayer {
@@ -1698,9 +1808,7 @@ public final class PlayerEngine: ObservableObject {
             loadTrack(atOrderIndex: nextPlayable, autoPlay: true)
             maybePrefetchRadio()
         } else if radioFeed != nil {
-            Task {
-                await appendRadioTracksAndAdvance()
-            }
+            fetchRadioTracks(advance: true)
         } else if let wrappedPlayable = findPlayableOrderIndex(startingAt: 0, step: 1, wrapAround: false) {
             loadTrack(atOrderIndex: wrappedPlayable, autoPlay: true)
         } else {
@@ -1755,6 +1863,8 @@ public final class PlayerEngine: ObservableObject {
 
     /// 跳转到指定秒数（对应 Seek）
     public func seek(to seconds: TimeInterval) {
+        if currentItemEnded { advanceAfterRadioFetch = false }
+        currentItemEnded = false
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         self.position = clamped
         self.lastObservedMediaPosition = clamped
@@ -2012,6 +2122,8 @@ public final class PlayerEngine: ObservableObject {
     }
 
     public func stopAndClear() {
+        currentItemEnded = false
+        endRadio()
         cleanupAVPlayer()
         cleanupStandbyPlayer()
         setSleepTimer(.off)
@@ -2033,6 +2145,7 @@ public final class PlayerEngine: ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         syncRemoteCommandAvailability()
+        onSessionChanged?()
     }
 
     // MARK: - 会话恢复（Session Restore）
@@ -2044,18 +2157,25 @@ public final class PlayerEngine: ObservableObject {
         let livePos = isPlaying ? livePlaybackPosition() : position
         let safePos = (livePos.isFinite && livePos >= 0) ? livePos : position
         return SavedPlaybackSession(
-            queue: orderedQueue,
+            queue: queue,
             currentIndex: currentOrderIndex,
             positionSeconds: safePos,
             shuffle: shuffle,
-            repeatMode: repeatMode
+            repeatMode: repeatMode,
+            order: order
         )
     }
 
     public func restoreSession(_ session: SavedPlaybackSession) {
         guard !session.queue.isEmpty else { return }
+        endRadio()
         self.queue = session.queue
-        self.order = Array(0..<session.queue.count)
+        if let saved = session.order, saved.count == queue.count,
+           saved.allSatisfy(queue.indices.contains), Set(saved).count == queue.count {
+            self.order = saved
+        } else {
+            self.order = Array(queue.indices)
+        }
         self.shuffle = session.shuffle
         self.repeatMode = session.repeatMode
         let idx = min(max(session.currentIndex, 0), session.queue.count - 1)
@@ -2085,6 +2205,8 @@ public final class PlayerEngine: ObservableObject {
         guard orderIndex >= 0 && orderIndex < order.count else { return }
         let queueIdx = order[orderIndex]
         let track = queue[queueIdx]
+        currentItemEnded = false
+        advanceAfterRadioFetch = false
 
         loadGeneration += 1
         let gen = loadGeneration
@@ -2269,12 +2391,7 @@ public final class PlayerEngine: ObservableObject {
                 parsed = LyricsEngine.fromSource(rawLyrics)
             }
             if parsed.isEmpty, let offlineAudioURL {
-                let lrcURL = offlineAudioURL.deletingPathExtension().appendingPathExtension("lrc")
-                if let data = try? Data(contentsOf: lrcURL),
-                   let text = LocalMusicSource.decodeTextWithFallback(data),
-                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    parsed = LyricsEngine.fromSource(RawLyrics(lrc: text))
-                }
+                parsed = LyricsEngine.fromSource(LocalMusicSource.sidecarLyrics(for: offlineAudioURL))
             }
             guard self.loadGeneration == gen else { return }
             self.lyrics = parsed
@@ -2736,9 +2853,10 @@ public final class PlayerEngine: ObservableObject {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                self?.handleTrackEnded()
+                guard let self, let item, self.loadGeneration == gen, self.avPlayer?.currentItem === item else { return }
+                self.handleTrackEnded()
             }
         }
 
@@ -3057,6 +3175,7 @@ public final class PlayerEngine: ObservableObject {
     }
 
     private func handleTrackEnded() {
+        currentItemEnded = true
         if let tr = currentTrack, tr.isEpisode {
             onEpisodePositionUpdated?(tr.compositeKey, nil)
         }
@@ -3071,7 +3190,7 @@ public final class PlayerEngine: ObservableObject {
         }
         if findPlayableOrderIndex(startingAt: currentOrderIndex + 1, step: 1, wrapAround: false) == nil {
             if radioFeed != nil {
-                Task { await appendRadioTracksAndAdvance() }
+                fetchRadioTracks(advance: true)
                 return
             }
             if repeatMode == .off {
@@ -3098,38 +3217,46 @@ public final class PlayerEngine: ObservableObject {
     }
 
     private func maybePrefetchRadio() {
-        guard let feed = radioFeed, !isFetchingRadio, order.count - currentOrderIndex <= 2 else { return }
-        isFetchingRadio = true
-        Task {
-            let more = await feed()
-            self.isFetchingRadio = false
-            guard self.radioFeed != nil, !more.isEmpty else { return }
-            let startIdx = self.queue.count
-            self.queue.append(contentsOf: more)
-            for i in 0..<more.count {
-                self.order.append(startIdx + i)
-            }
-        }
+        guard order.count - currentOrderIndex <= 2 else { return }
+        fetchRadioTracks(advance: false)
     }
 
-    private func appendRadioTracksAndAdvance() async {
-        guard let feed = radioFeed, !isFetchingRadio else { return }
-        isFetchingRadio = true
-        let more = await feed()
-        isFetchingRadio = false
-        guard !more.isEmpty else {
-            isPlaying = false
-            errorMessage = I18n.t("The station has nothing more right now")
-            return
+    private func fetchRadioTracks(advance: Bool) {
+        guard let feed = radioFeed else { return }
+        if advance { advanceAfterRadioFetch = true }
+        guard radioFetchTask == nil else { return }
+        radioFetchTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let more = await feed()
+            // 插件即使忽略取消信号，旧结果也不能改写新队列或释放新请求。
+            guard !Task.isCancelled, let self else { return }
+            radioFetchTask = nil
+            let shouldAdvance = advanceAfterRadioFetch
+            advanceAfterRadioFetch = false
+            guard !more.isEmpty else {
+                if shouldAdvance {
+                    if currentItemEnded {
+                        isPlaying = false
+                        isLoading = false
+                        updateNowPlayingCenter()
+                        onSessionChanged?()
+                    }
+                    errorMessage = I18n.t("The station has nothing more right now")
+                }
+                return
+            }
+            let firstNewOrder = order.count
+            let firstNewTrack = queue.count
+            queue.append(contentsOf: more)
+            order.append(contentsOf: firstNewTrack..<queue.count)
+            if shouldAdvance {
+                if let target = findPlayableOrderIndex(startingAt: firstNewOrder, step: 1, wrapAround: false) {
+                    loadTrack(atOrderIndex: target, autoPlay: true)
+                } else {
+                    markQueueUnavailable(startingAt: firstNewOrder)
+                }
+            }
         }
-        let startIdx = queue.count
-        let oldOrderCount = order.count
-        queue.append(contentsOf: more)
-        for i in 0..<more.count {
-            order.append(startIdx + i)
-        }
-        let targetIdx = findPlayableOrderIndex(startingAt: oldOrderCount, step: 1, wrapAround: false) ?? oldOrderCount
-        loadTrack(atOrderIndex: targetIdx, autoPlay: true)
     }
 
     private func detachObserversFromActivePlayer() {
@@ -4124,8 +4251,9 @@ public final class PlayerEngine: ObservableObject {
                 } onCancel: {
                     downloader.cancel()
                 }
-                guard let outcome, !Task.isCancelled else { return }
+                guard let outcome else { return }
                 defer { try? FileManager.default.removeItem(at: outcome.tempFileURL) }
+                guard !Task.isCancelled else { return }
 
                 let storedURL = try self.diskCache.store(
                     tempFileURL: outcome.tempFileURL,
@@ -4145,7 +4273,7 @@ public final class PlayerEngine: ObservableObject {
     }
 
     /// 按块流式落盘并在响应头或累计字节超出上限时立即断开连接，零内存滞留且不浪费超大文件流量
-    private final class BoundedBackgroundDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    final class BoundedBackgroundDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         struct Outcome: Sendable {
             let tempFileURL: URL
             let mimeType: String?
@@ -4159,6 +4287,7 @@ public final class PlayerEngine: ObservableObject {
         private var continuation: CheckedContinuation<Outcome?, Never>?
         private var tempURL: URL?
         private var fileHandle: FileHandle?
+        private var expectedBytes: Int64 = -1
         private var writtenBytes: Int64 = 0
         private var mimeType: String?
         private var finished = false
@@ -4226,14 +4355,24 @@ public final class PlayerEngine: ObservableObject {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode),
+                  !AudioStreamProxy.isErrorDocument(http) else {
                 completionHandler(.cancel)
                 finish(outcome: nil, removeTemp: true)
                 return
             }
-            let expectedLen = http.expectedContentLength > 0
+            var expectedLen = http.expectedContentLength > 0
                 ? http.expectedContentLength
                 : (http.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) } ?? -1)
+            if http.statusCode == 206 {
+                guard case let .segment(start, end, total?)? = AudioStreamProxy.ByteRange(http.value(forHTTPHeaderField: "Content-Range")),
+                      start == 0, end + 1 == total, expectedLen < 0 || expectedLen == total else {
+                    completionHandler(.cancel)
+                    finish(outcome: nil, removeTemp: true)
+                    return
+                }
+                expectedLen = total
+            }
             if expectedLen > maxBytes {
                 completionHandler(.cancel)
                 finish(outcome: nil, removeTemp: true)
@@ -4245,6 +4384,7 @@ public final class PlayerEngine: ObservableObject {
             FileManager.default.createFile(atPath: tmp.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: tmp) else {
                 completionHandler(.cancel)
+                try? FileManager.default.removeItem(at: tmp)
                 finish(outcome: nil, removeTemp: true)
                 return
             }
@@ -4259,6 +4399,7 @@ public final class PlayerEngine: ObservableObject {
             }
             tempURL = tmp
             fileHandle = handle
+            expectedBytes = expectedLen
             mimeType = http.mimeType
             lock.unlock()
             completionHandler(.allow)
@@ -4277,9 +4418,9 @@ public final class PlayerEngine: ObservableObject {
                 finish(outcome: nil, removeTemp: true)
                 return
             }
-            writtenBytes = nextTotal
             do {
                 try handle.write(contentsOf: data)
+                writtenBytes = nextTotal
                 lock.unlock()
             } catch {
                 lock.unlock()
@@ -4293,8 +4434,13 @@ public final class PlayerEngine: ObservableObject {
                 return
             }
             lock.lock()
-            let ok = !finished && writtenBytes > 8192 && writtenBytes <= maxBytes
             let tmp = tempURL
+            var ok = false
+            if !finished, writtenBytes > 8192, writtenBytes <= maxBytes, expectedBytes < 0 || expectedBytes == writtenBytes,
+               let tmp, let handle = fileHandle {
+                ok = AudioStreamProxy.verifiedCacheFile(tmp, handle: handle, bytes: writtenBytes)
+                fileHandle = nil
+            }
             let mime = mimeType
             lock.unlock()
             if ok, let tmp {

@@ -136,7 +136,9 @@ public struct PluginManifest: Codable, Hashable, Sendable {
 
 /// Web 登录请求参数（对应 plugin.WebSignIn）
 public struct WebSignInRequest: Codable, Hashable, Identifiable, Sendable {
-    public var id: String { "\(pluginId ?? "plugin"):\(url)" }
+    private let presentationID = UUID()
+    public var id: String { presentationID.uuidString }
+    private enum CodingKeys: String, CodingKey { case pluginId, pluginName, url, cookiesOf, until, userAgent }
     public var pluginId: String?
     public var pluginName: String?
     public var url: String
@@ -561,7 +563,41 @@ public enum PluginModuleTranspiler {
         public let exports: Set<String>
     }
 
-    private static let transpilerCacheVersion = 3
+    private static let transpilerCacheVersion = 6
+
+    // 仅在导入明确标为 TS 的模块时创建；编译环境不提供插件宿主、账户或网络接口。
+    private final class TypeScriptReader {
+        private static let program: String? = {
+            #if SWIFT_PACKAGE
+            let bundle = Bundle.module
+            #else
+            let bundle = Bundle.main
+            #endif
+            guard let url = bundle.url(forResource: "MyGoTypeScript", withExtension: "js") else { return nil }
+            return try? String(contentsOf: url, encoding: .utf8)
+        }()
+        private var transform: JSValue?
+
+        func strip(_ text: String) throws -> String {
+            if transform == nil {
+                guard let program = Self.program, let context = JSContext() else {
+                    throw SourceError.message("TypeScript compiler is unavailable")
+                }
+                context.evaluateScript(program)
+                guard context.exception == nil,
+                      let entry = context.objectForKeyedSubscript("MyGoTypeScript")?.objectForKeyedSubscript("strip"),
+                      entry.isObject else { throw SourceError.message("TypeScript compiler failed to initialize") }
+                transform = entry
+            }
+            guard let transform, let context = transform.context else { throw SourceError.message("TypeScript compiler is unavailable") }
+            context.exception = nil
+            guard let result = transform.call(withArguments: [text]), context.exception == nil,
+                  result.isString, let js = result.toString() else {
+                throw SourceError.message("Invalid TypeScript: \(context.exception?.toString() ?? "parse error")")
+            }
+            return js
+        }
+    }
 
     private struct FileStamp: Codable, Equatable {
         let relativePath: String
@@ -578,16 +614,17 @@ public enum PluginModuleTranspiler {
 
     /// 扫描单文件并转换为可运行 JS（兼容无本地 import 场景与直接代码转译测试）
     public static func transpile(_ source: String, isTypeScript: Bool = false) -> TranspiledModule {
-        let stripped = preprocessTypeScriptIfNeeded(source, force: isTypeScript)
+        let stripped = (isTypeScript ? try? TypeScriptReader().strip(source) : nil)
+            ?? preprocessTypeScriptIfNeeded(source, force: isTypeScript)
         let rewritten = rewriteESM(stripped, isRoot: true, moduleResolver: nil)
-        var footer = "\nglobalThis.__exports = globalThis.__exports || {};\n"
-        for name in rewritten.exports.sorted() {
+        var footer = ""
+        for name in rewritten.localBindings.sorted() {
             footer += "if (typeof \(name) !== 'undefined') { globalThis.__exports[\"\(name)\"] = \(name); }\n"
         }
         for assign in rewritten.aliasAssignments {
             footer += assign + "\n"
         }
-        let finalCode = "(function() {\n" + rewritten.code + "\n" + footer + "})();"
+        let finalCode = "(function() {\nglobalThis.__exports = globalThis.__exports || {};\n" + rewritten.code + "\n" + footer + "})();"
         return TranspiledModule(code: finalCode, exports: rewritten.exports)
     }
 
@@ -597,6 +634,15 @@ public enum PluginModuleTranspiler {
         let canonicalEntry = entryURL.standardizedFileURL.resolvingSymlinksInPath()
         guard isInsideDirectory(canonicalEntry, root: canonicalRoot) else {
             throw SourceError.message("main must reside inside plugin directory")
+        }
+
+        let typeScript = TypeScriptReader()
+        func readModule(_ text: String, at url: URL) throws -> String {
+            switch url.pathExtension.lowercased() {
+            case "ts", "mts": return try typeScript.strip(text)
+            case "tsx": return preprocessTypeScriptIfNeeded(text, force: true)
+            default: return preprocessTypeScriptIfNeeded(text, force: false)
+            }
         }
 
         var moduleIDMap: [URL: String] = [:]
@@ -632,8 +678,7 @@ public enum PluginModuleTranspiler {
             }
 
             let rawSource = try String(contentsOf: resolved, encoding: .utf8)
-            let isTS = ["ts", "mts", "tsx"].contains(resolved.pathExtension.lowercased())
-            let stripped = preprocessTypeScriptIfNeeded(rawSource, force: isTS)
+            let stripped = try readModule(rawSource, at: resolved)
 
             var resolverError: Error?
             let currentDir = resolved.deletingLastPathComponent()
@@ -655,7 +700,7 @@ public enum PluginModuleTranspiler {
 
             var exportFooter = ""
             let targetObj = isRoot ? "globalThis.__exports" : "__modExports"
-            for name in rewritten.exports.sorted() {
+            for name in rewritten.localBindings.sorted() {
                 exportFooter += "if (typeof \(name) !== 'undefined') { \(targetObj)[\"\(name)\"] = \(name); }\n"
             }
             for assign in rewritten.aliasAssignments {
@@ -677,8 +722,7 @@ public enum PluginModuleTranspiler {
         // 先编译依赖模块收集所有 factories，再组装完整入口脚本
         let resolvedEntry = canonicalEntry
         let rawEntry = try String(contentsOf: resolvedEntry, encoding: .utf8)
-        let entryIsTS = ["ts", "mts", "tsx"].contains(resolvedEntry.pathExtension.lowercased())
-        let strippedEntry = preprocessTypeScriptIfNeeded(rawEntry, force: entryIsTS)
+        let strippedEntry = try readModule(rawEntry, at: resolvedEntry)
 
         var entryResolveError: Error?
         let entryDir = resolvedEntry.deletingLastPathComponent()
@@ -698,8 +742,8 @@ public enum PluginModuleTranspiler {
             throw entryResolveError
         }
 
-        var footer = "\nglobalThis.__exports = globalThis.__exports || {};\n"
-        for name in entryRewritten.exports.sorted() {
+        var footer = ""
+        for name in entryRewritten.localBindings.sorted() {
             footer += "if (typeof \(name) !== 'undefined') { globalThis.__exports[\"\(name)\"] = \(name); }\n"
         }
         for assign in entryRewritten.aliasAssignments {
@@ -724,7 +768,7 @@ public enum PluginModuleTranspiler {
             """
         }
 
-        let finalCode = "(function() {\n" + prelude + "\n" + entryRewritten.code + "\n" + footer + "})();"
+        let finalCode = "(function() {\nglobalThis.__exports = globalThis.__exports || {};\n" + prelude + "\n" + entryRewritten.code + "\n" + footer + "})();"
         return TranspiledModule(code: finalCode, exports: entryRewritten.exports)
     }
 
@@ -984,7 +1028,8 @@ public enum PluginModuleTranspiler {
 
                 case .lineComment:
                     codeFlags[i] = false
-                    if c == "\n" {
+                    // Swift 将 CRLF 视作一个字符；JS 行注释还可由 CR、行分隔符或段落分隔符结束。
+                    if c == "\n" || c == "\r\n" || c == "\r" || c == "\u{2028}" || c == "\u{2029}" {
                         state = .code
                     }
                     i += 1
@@ -1096,6 +1141,7 @@ public enum PluginModuleTranspiler {
     private struct ESMRewriteResult {
         let code: String
         let exports: Set<String>
+        let localBindings: Set<String>
         let aliasAssignments: [String]
     }
 
@@ -1106,6 +1152,7 @@ public enum PluginModuleTranspiler {
     ) -> ESMRewriteResult {
         var working = source
         var exports = Set<String>()
+        var localBindings = Set<String>()
         var aliasAssignments: [String] = []
         let targetExportsObj = isRoot ? "globalThis.__exports" : "__modExports"
 
@@ -1152,7 +1199,7 @@ public enum PluginModuleTranspiler {
                 let spec = String(groups[2])
                 guard let modID = moduleResolver(spec) else { return nil }
                 let pairs = parseNamedSpecifiers(String(groups[1]))
-                let props = pairs.map { $0.local == $0.exported ? $0.local : "\($0.exported): \($0.local)" }.joined(separator: ", ")
+                let props = pairs.map { $0.local == $0.exported ? $0.local : "\($0.local): \($0.exported)" }.joined(separator: ", ")
                 return props.isEmpty ? "__requireLocal(\"\(modID)\");" : "const { \(props) } = __requireLocal(\"\(modID)\");"
             }
 
@@ -1205,14 +1252,14 @@ public enum PluginModuleTranspiler {
             let asyncKw = groups[1].isEmpty ? "" : "async "
             let starOrSpace = String(groups[2]).contains("*") ? "* " : " "
             let name = String(groups[3])
-            exports.insert(name)
+            localBindings.insert(name)
             return "\(asyncKw)function\(starOrSpace)\(name)"
         }
 
         // 3. export class Name
         applySafeCodeRegex(#"(?m)^[ \t]*export[ \t]+class[ \t]+([A-Za-z0-9_$]+)"#) { groups, _ in
             let name = String(groups[1])
-            exports.insert(name)
+            localBindings.insert(name)
             return "class \(name)"
         }
 
@@ -1220,14 +1267,14 @@ public enum PluginModuleTranspiler {
         applySafeCodeRegex(#"(?m)^[ \t]*export[ \t]+(const|let|var)[ \t]+([A-Za-z0-9_$]+)"#) { groups, _ in
             let decl = String(groups[1])
             let name = String(groups[2])
-            exports.insert(name)
+            localBindings.insert(name)
             return "\(decl) \(name)"
         }
         applySafeCodeRegex(#"(?m)^[ \t]*export[ \t]+(const|let|var)[ \t]+\{([^}]+)\}"#) { groups, _ in
             let decl = String(groups[1])
             let inner = String(groups[2])
             for spec in parseNamedSpecifiers(inner) {
-                exports.insert(spec.exported)
+                localBindings.insert(spec.exported)
             }
             return "\(decl) {\(inner)}"
         }
@@ -1259,7 +1306,7 @@ public enum PluginModuleTranspiler {
             return ""
         }
 
-        return ESMRewriteResult(code: working, exports: exports, aliasAssignments: aliasAssignments)
+        return ESMRewriteResult(code: working, exports: exports.union(localBindings), localBindings: localBindings, aliasAssignments: aliasAssignments)
     }
 
     private static func parseNamedSpecifiers(_ body: String) -> [(local: String, exported: String)] {
@@ -1798,7 +1845,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                 return trimmed
             }
         }
-        return "0.1.24.8"
+        return "0.1.24.9"
     }()
     private static let defaultCallTimeout: TimeInterval = 30
     private static let signInCallTimeout: TimeInterval = 300
@@ -1822,6 +1869,93 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     private var transpiled: PluginModuleTranspiler.TranspiledModule
     private var context: JSContext?
 
+    // 每次交互登录独占一个 JS 上下文，只有原音源能把已确认的数据写入磁盘。
+    private let isLoginCopy: Bool
+    private weak var loginOwner: JSPluginSource?
+    private enum LoginPhase { case pending, accepted, discarded }
+    private var loginPhase: LoginPhase? = nil
+    private var loginWrites: [String: Any?] = [:]
+    private var pendingRemovals: Set<URL> = []
+    private var cancelPendingCall: (@Sendable () -> Void)?
+    private var acceptedRuntime: JSPluginSource?
+
+    init(loginFor owner: JSPluginSource) {
+        isLoginCopy = true
+        manifest = owner.manifest
+        pluginDir = owner.pluginDir
+        dataDir = owner.dataDir
+        transpiled = owner.transpiled
+        locales = owner.locales
+        loginOwner = owner
+        loginPhase = .pending
+    }
+
+    var loginWasDiscarded: Bool {
+        guard let owner = loginOwner else { return isLoginCopy }
+        return owner.lock.withLock { loginPhase == .discarded }
+    }
+
+    private func readStorage(_ key: String) -> Any? {
+        guard let owner = isLoginCopy ? loginOwner : self else { return nil }
+        return owner.lock.withLock {
+            if loginPhase == .discarded { return nil }
+            if loginPhase == .pending, let value = loginWrites[key] { return value }
+            return owner.storageMap[key]
+        }
+    }
+
+    private func writeStorage(_ value: Any?, key: String) {
+        guard let owner = isLoginCopy ? loginOwner : self else { return }
+        owner.lock.withLock {
+            switch loginPhase {
+            case .discarded: return
+            case .pending: loginWrites.updateValue(value, forKey: key)
+            default:
+                owner.storageMap[key] = value
+                owner.scheduleStoragePersistenceLocked()
+            }
+        }
+    }
+
+    func acceptLogin() {
+        guard let owner = loginOwner else { return }
+        owner.lock.withLock {
+            guard loginPhase == .pending else { return }
+            for (key, value) in loginWrites { owner.storageMap[key] = value }
+            if !loginWrites.isEmpty { owner.scheduleStoragePersistenceLocked() }
+            loginWrites.removeAll()
+            for url in pendingRemovals { try? FileManager.default.removeItem(at: url) }
+            pendingRemovals.removeAll()
+            loginPhase = .accepted
+            // 部分插件仅在模块变量里缓存账号；后续请求复用成功的实例，在途播放不重置。
+            owner.acceptedRuntime = self
+        }
+        jsQueue.async { self.cancelPendingCall = nil }
+    }
+
+    func discardLogin() {
+        guard let owner = loginOwner else { return }
+        let cleanup = owner.lock.withLock { () -> Bool in
+            guard loginPhase == .pending else { return false }
+            loginPhase = .discarded
+            loginWrites.removeAll()
+            pendingRemovals.removeAll()
+            return true
+        }
+        guard cleanup else { return }
+        jsQueue.async {
+            self.cancelPendingCall?()
+            self.cancelPendingCall = nil
+            if self.can("cancelSignIn"), let ctx = self.context {
+                ctx.evaluateScript("try { Promise.resolve(__exports.cancelSignIn()).catch(function(){}); } catch (_) {}")
+                ctx.exception = nil
+            }
+            self.timerCenter.cancelAll()
+            self.httpClient.invalidate()
+            self.context = nil
+        }
+    }
+
     public var onSignInPrompt: (@Sendable (SignInPrompt) -> Void)?
     public var onOpenURL: (@Sendable (URL) -> Void)?
     public var onWebSignIn: (@Sendable (WebSignInRequest) async throws -> String)?
@@ -1830,6 +1964,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     private static let placeholderRegex = try! NSRegularExpression(pattern: #"\{(setting|storage):([^{}]+)\}"#)
 
     public init(pluginDir: URL, dataRootDir: URL) throws {
+        isLoginCopy = false
         self.pluginDir = pluginDir.standardizedFileURL
         let manifestURL = self.pluginDir.appendingPathComponent("plugin.json")
         let manifestData = try Data(contentsOf: manifestURL)
@@ -2019,6 +2154,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     }
 
     public func isProcessGranted() -> Bool {
+        if let owner = loginOwner { return owner.isProcessGranted() }
         lock.lock()
         defer { lock.unlock() }
         return granted
@@ -2180,7 +2316,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
 
         // 真实 DispatchSource 定时器引擎（支持传参、clearTimeout/clearInterval 真实取消）
         let scheduleTimerNative: @convention(block) (JSValue, JSValue, Bool, JSValue) -> Int = { [weak self] callback, delayVal, repeats, argsArrayVal in
-            guard let self, callback.isObject else { return 0 }
+            guard let self, let ctx = JSContext.current(), !self.loginWasDiscarded, callback.isObject else { return 0 }
             let delayMs = delayVal.isUndefined || delayVal.isNull ? 0 : Int(delayVal.toInt32())
             // 使用 JSManagedValue 绑定在当前虚拟机，避免野指针并允许取消时自动回收
             let managedCallback = JSManagedValue(value: callback)
@@ -2189,7 +2325,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
             ctx.virtualMachine.addManagedReference(managedArgs, withOwner: self)
 
             return self.timerCenter.schedule(delayMs: delayMs, repeats: repeats, queue: self.jsQueue) { [weak self] in
-                guard let self, let activeCtx = self.context else { return }
+                guard let self, !self.loginWasDiscarded, let activeCtx = self.context else { return }
                 guard let fn = managedCallback?.value, !fn.isUndefined else { return }
                 var callArgs: [Any] = []
                 if let arr = managedArgs?.value, arr.isArray {
@@ -2308,7 +2444,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
         ctx.setObject(nativeAbortFetch, forKeyedSubscript: "__nativeAbortFetch" as NSString)
 
         let nativeFetch: @convention(block) (String, String, JSValue, JSValue, JSValue) -> Void = { [weak self] reqID, urlString, optionsVal, resolve, reject in
-            guard let self else { return }
+            guard let self, !self.loginWasDiscarded else { return }
             guard let url = URL(string: urlString),
                   let scheme = url.scheme?.lowercased(),
                   (scheme == "http" || scheme == "https"),
@@ -2387,6 +2523,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                         message = error.localizedDescription
                     }
                     self.jsQueue.async {
+                        guard !self.loginWasDiscarded else { return }
                         _ = reject.call(withArguments: [message])
                     }
                     return
@@ -2399,6 +2536,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                     httpResp: httpResp
                 )
                 self.jsQueue.async {
+                    guard !self.loginWasDiscarded else { return }
                     _ = resolve.call(withArguments: [payload])
                 }
             }
@@ -2440,20 +2578,37 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
             }
 
             if (typeof globalThis.AbortSignal === 'undefined') {
+                // 未被观察的组合信号可回收；长时间运行的插件不会一直保留旧轮询。
+                const unlink = ({sources, ref}) => {
+                    for (const parent of sources) parent.deref()?._dependents.delete(ref);
+                };
+                const collected = new FinalizationRegistry(unlink);
                 globalThis.AbortSignal = class AbortSignal {
                     constructor() {
                         this.aborted = false;
                         this.reason = undefined;
-                        this.onabort = null;
+                        this._onabort = null;
+                        this._dependents = new Map();
                         this._listeners = [];
+                    }
+                    get onabort() { return this._onabort; }
+                    set onabort(fn) { this._onabort = fn; this._syncRetention(); }
+                    _syncRetention() {
+                        if (!this._link || this.aborted) return;
+                        const keep = this._listeners.length || typeof this.onabort === 'function';
+                        for (const parent of this._link.sources) {
+                            parent.deref()?._dependents.set(this._link.ref, keep ? this : null);
+                        }
                     }
                     addEventListener(type, fn, opts) {
                         if (type !== 'abort' || typeof fn !== 'function') return;
                         this._listeners.push({ fn: fn, once: !!(opts && opts.once) });
+                        this._syncRetention();
                     }
                     removeEventListener(type, fn) {
                         if (type !== 'abort') return;
                         this._listeners = this._listeners.filter(function(item) { return item.fn !== fn; });
+                        this._syncRetention();
                     }
                     dispatchEvent(ev) {
                         if (typeof this.onabort === 'function') {
@@ -2461,6 +2616,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                         }
                         const current = this._listeners.slice();
                         this._listeners = this._listeners.filter(function(item) { return !item.once; });
+                        this._syncRetention();
                         for (let i = 0; i < current.length; i++) {
                             try { current[i].fn.call(this, ev); } catch (_) {}
                         }
@@ -2468,14 +2624,53 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                     }
                     throwIfAborted() {
                         if (this.aborted) {
-                            throw this.reason || new DOMException('The operation was aborted.', 'AbortError');
+                            throw this.reason;
                         }
                     }
                     _triggerAbort(reason) {
                         if (this.aborted) return;
-                        this.aborted = true;
-                        this.reason = reason !== undefined ? reason : new DOMException('The operation was aborted.', 'AbortError');
-                        this.dispatchEvent({ type: 'abort', target: this });
+                        const why = reason !== undefined ? reason : new DOMException('The operation was aborted.', 'AbortError');
+                        const affected = [this];
+                        for (const ref of this._dependents.keys()) {
+                            const child = ref.deref();
+                            if (child && !child.aborted) affected.push(child);
+                        }
+                        // 先确定所有状态，再通知插件，避免回调内取消另一来源时改变首个原因。
+                        for (const signal of affected) {
+                            signal.aborted = true;
+                            signal.reason = why;
+                            if (signal._link) {
+                                unlink(signal._link);
+                                collected.unregister(signal);
+                                signal._link = null;
+                            }
+                        }
+                        this._dependents.clear();
+                        for (const signal of affected) signal.dispatchEvent({ type: 'abort', target: signal });
+                    }
+                    static any(signals) {
+                        if (!signals || (typeof signals !== 'object' && typeof signals !== 'function')) throw new TypeError('Expected an iterable');
+                        const list = [];
+                        for (const signal of signals) {
+                            if (!(signal instanceof AbortSignal)) throw new TypeError('Expected an AbortSignal');
+                            list.push(signal);
+                        }
+                        const result = new AbortSignal();
+                        const first = list.find(signal => signal.aborted);
+                        if (first) { result._triggerAbort(first.reason); return result; }
+                        const roots = new Set();
+                        for (const signal of list) {
+                            if (!signal._link) { roots.add(signal); continue; }
+                            for (const ref of signal._link.sources) {
+                                const parent = ref.deref();
+                                if (parent) roots.add(parent);
+                            }
+                        }
+                        const ref = new WeakRef(result);
+                        result._link = { sources: Array.from(roots, root => new WeakRef(root)), ref };
+                        for (const root of roots) root._dependents.set(ref, null);
+                        if (roots.size) collected.register(result, result._link, result);
+                        return result;
                     }
                     static abort(reason) {
                         const s = new AbortSignal();
@@ -2809,6 +3004,37 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                 [Symbol.iterator]() { return this.entries(); }
             };
 
+            // 网络层已缓冲正文；按请求解码并向读取器交付，不再发网络请求。
+            function bufferedBody(response) {
+                let owner = null;
+                return {
+                    get locked() { return owner !== null; },
+                    async cancel() {
+                        if (owner) throw new TypeError('Body is locked');
+                        response.bodyUsed = true;
+                    },
+                    getReader(options) {
+                        if (owner || options?.mode !== undefined) throw new TypeError('Cannot acquire this reader');
+                        const reader = {
+                            async read() {
+                                if (owner !== reader) throw new TypeError('Reader released');
+                                if (response.bodyUsed) return { done: true, value: undefined };
+                                response.bodyUsed = true;
+                                const value = response._bodyBytes();
+                                return value.length ? { done: false, value } : { done: true, value: undefined };
+                            },
+                            async cancel() {
+                                if (owner !== reader) throw new TypeError('Reader released');
+                                response.bodyUsed = true;
+                            },
+                            releaseLock() { if (owner === reader) owner = null; }
+                        };
+                        owner = reader;
+                        return reader;
+                    }
+                };
+            }
+
             globalThis.Response = class Response {
                 constructor(body, init) {
                     const opts = init || {};
@@ -2819,25 +3045,24 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                     this.redirected = !!opts.redirected;
                     this.headers = opts.headers instanceof Headers ? opts.headers : new Headers(opts.headers);
                     this._text = body === undefined || body === null ? '' : (typeof body === 'string' ? body : String(body));
-                    this._base64 = opts._base64 || null;
+                    this._base64 = body == null ? null : (opts._base64 ?? null);
                     this.bodyUsed = false;
+                    this.body = body == null ? null : bufferedBody(this);
                 }
-                text() { this.bodyUsed = true; return Promise.resolve(this._text); }
-                json() {
-                    this.bodyUsed = true;
-                    try { return Promise.resolve(JSON.parse(this._text)); }
-                    catch (e) { return Promise.reject(e); }
+                _bodyBytes() {
+                    return this._base64 !== null ? b64ToBytes(this._base64) : new TextEncoder().encode(this._text);
                 }
-                arrayBuffer() {
-                    this.bodyUsed = true;
-                    if (this._base64 !== null) return Promise.resolve(b64ToBytes(this._base64).buffer);
-                    return Promise.resolve(new TextEncoder().encode(this._text).buffer);
+                _assertUnused() {
+                    if (this.bodyUsed || this.body?.locked) throw new TypeError('Body already used or locked');
                 }
-                bytes() {
-                    return this.arrayBuffer().then(buf => new Uint8Array(buf));
-                }
+                _consume() { this._assertUnused(); this.bodyUsed = this.body !== null; }
+                async text() { this._consume(); return this._text; }
+                async json() { return JSON.parse(await this.text()); }
+                async arrayBuffer() { this._consume(); return this._bodyBytes().buffer; }
+                async bytes() { this._consume(); return this._bodyBytes(); }
                 clone() {
-                    return new Response(this._text, {
+                    this._assertUnused();
+                    return new Response(this.body ? this._text : null, {
                         status: this.status,
                         statusText: this.statusText,
                         url: this.url,
@@ -2896,7 +3121,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
 
                 const signal = req.signal;
                 if (signal && signal.aborted) {
-                    return Promise.reject(signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+                    return Promise.reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
                 }
 
                 const reqId = 'f_' + (fetchCounter++);
@@ -2912,7 +3137,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                             settled = true;
                             __nativeAbortFetch(reqId);
                             cleanup();
-                            reject(signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+                            reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
                         };
                         signal.addEventListener('abort', onAbort, { once: true });
                     }
@@ -2930,7 +3155,8 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                         if (Array.isArray(raw.setCookies) && raw.setCookies.length > 0) {
                             h._setCookies = raw.setCookies.slice();
                         }
-                        resolve(new Response(raw.text, {
+                        const noBody = req.method.toUpperCase() === 'HEAD' || [204, 205, 304].includes(raw.status);
+                        resolve(new Response(noBody ? null : raw.text, {
                             status: raw.status,
                             statusText: raw.statusText,
                             url: raw.url,
@@ -2967,9 +3193,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
         let storageObj = JSValue(newObjectIn: ctx)!
         let storageGet: @convention(block) (String) -> JSValue = { [weak self] key in
             guard let self, let ctx = JSContext.current() else { return JSValue(undefinedIn: JSContext.current()) }
-            self.lock.lock()
-            let val = self.storageMap[key]
-            self.lock.unlock()
+            let val = self.readStorage(key)
             guard let val else { return JSValue(undefinedIn: ctx) }
             if let data = Self.encodeAnyJSON(val),
                let jsonStr = String(data: data, encoding: .utf8) {
@@ -2986,17 +3210,11 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                   let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
                 return
             }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            self.storageMap[key] = obj
-            self.scheduleStoragePersistenceLocked()
+            self.writeStorage(obj, key: key)
         }
         let storageRemove: @convention(block) (String) -> Void = { [weak self] key in
             guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            self.storageMap.removeValue(forKey: key)
-            self.scheduleStoragePersistenceLocked()
+            self.writeStorage(nil, key: key)
         }
         storageObj.setObject(storageGet, forKeyedSubscript: "get" as NSString)
         storageObj.setObject(storageSet, forKeyedSubscript: "set" as NSString)
@@ -3057,7 +3275,8 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                 }
                 return
             }
-            self?.onOpenURL?(url)
+            guard let self, !self.loginWasDiscarded else { return }
+            self.onOpenURL?(url)
         }
         hostObj.setObject(openURLFn, forKeyedSubscript: "openURL" as NSString)
 
@@ -3065,7 +3284,8 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
         let signInPromptFn: @convention(block) (JSValue) -> Void = { [weak self] val in
             guard let dict = val.toDictionary() else { return }
             let prompt = SignInPrompt(qr: dict["qr"] as? String, text: dict["text"] as? String)
-            self?.onSignInPrompt?(prompt)
+            guard let self, !self.loginWasDiscarded else { return }
+            self.onSignInPrompt?(prompt)
         }
         hostObj.setObject(signInPromptFn, forKeyedSubscript: "signInPrompt" as NSString)
 
@@ -3080,7 +3300,12 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                 return
             }
             let target = self.dataDir.appendingPathComponent(cleaned)
-            try? FileManager.default.removeItem(at: target)
+            guard let owner = self.isLoginCopy ? self.loginOwner : self else { return }
+            let removeNow = owner.lock.withLock {
+                if self.loginPhase == .pending { self.pendingRemovals.insert(target); return false }
+                return self.loginPhase != .discarded
+            }
+            if removeNow { try? FileManager.default.removeItem(at: target) }
         }
         hostObj.setObject(removeDataDirFn, forKeyedSubscript: "removeDataDir" as NSString)
 
@@ -3196,14 +3421,14 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
 
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let queryParams = try Self.listenForSingleLocalRedirect(
+                    let queryParams = try self.listenForSingleLocalRedirect(
                         port: port,
                         expectedPath: expectedPath,
                         pageText: pageText,
                         timeoutSeconds: timeoutSeconds
                     )
                     self.jsQueue.async {
-                        _ = resolve.call(withArguments: [queryParams])
+                        if !self.loginWasDiscarded { _ = resolve.call(withArguments: [queryParams]) }
                     }
                 } catch {
                     self.jsQueue.async {
@@ -3230,7 +3455,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     }
 
     /// 在 127.0.0.1:<port> 启动一次性 HTTP 监听捕获 OAuth 登录回调并解析返回 query 参数字典
-    private static func listenForSingleLocalRedirect(
+    private func listenForSingleLocalRedirect(
         port: UInt16,
         expectedPath: String,
         pageText: String,
@@ -3265,22 +3490,18 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
-            var readSet = fd_set()
-            _ = withUnsafeMutableBytes(of: &readSet) { $0.initializeMemory(as: UInt8.self, repeating: 0) }
-            let fdIndex = Int(sock) / 32
-            let fdBit = Int32(1) << (Int(sock) % 32)
-            withUnsafeMutablePointer(to: &readSet.fds_bits) { ptr in
-                let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: Int32.self)
-                raw[fdIndex] |= fdBit
-            }
-            var tv = timeval(tv_sec: 1, tv_usec: 0)
-            let ready = Darwin.select(sock + 1, &readSet, nil, nil, &tv)
+            if loginWasDiscarded { throw CancellationError() }
+            var descriptor = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, 100)
             if ready <= 0 { continue }
 
             let client = Darwin.accept(sock, nil, nil)
             if client < 0 { continue }
             defer { Darwin.close(client) }
 
+            var readTimeout = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &readTimeout, socklen_t(MemoryLayout<timeval>.size))
+            if loginWasDiscarded { throw CancellationError() }
             var buf = [UInt8](repeating: 0, count: 8192)
             let n = Darwin.read(client, &buf, buf.count - 1)
             guard n > 0 else { continue }
@@ -3319,6 +3540,9 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
         args: [String: Any]? = nil,
         timeout: TimeInterval = defaultCallTimeout
     ) async throws -> Data? {
+        if let runtime = lock.withLock({ acceptedRuntime }) {
+            return try await runtime.callJSJSON(functionName, args: args, timeout: timeout)
+        }
         guard can(functionName) else {
             throw SourceError.unsupported(functionName)
         }
@@ -3355,6 +3579,10 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
 
             jsQueue.async {
                 do {
+                    if self.loginWasDiscarded { throw CancellationError() }
+                    if let owner = self.loginOwner, owner.lock.withLock({ self.loginPhase == .pending }) {
+                        self.cancelPendingCall = { finishOnce(.failure(CancellationError())) }
+                    }
                     let ctx = try self.ensureContext()
                     guard let exportsObj = ctx.objectForKeyedSubscript("__exports"),
                           let fn = exportsObj.objectForKeyedSubscript(functionName),
@@ -3492,6 +3720,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     }
 
     public func setting(_ key: String) -> String {
+        if let owner = loginOwner { return owner.setting(key) }
         lock.lock()
         defer { lock.unlock() }
         return settingsMap[key] ?? ""
@@ -3518,7 +3747,10 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
     }
 
     public func signIn() async throws -> Account? {
-        guard let data = try await callJSJSON("signIn", timeout: Self.signInCallTimeout) else { return nil }
+        let data = try await callJSJSON("signIn", timeout: Self.signInCallTimeout)
+        // 登录回调可能只写 storage 而不返回账号；在通知界面之前保存本次变更。
+        flushStorageSync()
+        guard let data else { return nil }
         return try JSONDecoder().decode(Account?.self, from: data)
     }
 

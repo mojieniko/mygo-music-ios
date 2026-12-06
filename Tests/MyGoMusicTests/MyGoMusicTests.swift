@@ -7,6 +7,7 @@ import Compression
 import CoreGraphics
 import Foundation
 import ImageIO
+import JavaScriptCore
 import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
@@ -14,6 +15,202 @@ import XCTest
 @testable import MyGoMusicUI
 
 final class MyGoMusicTests: XCTestCase {
+
+    func testESMImportAliasesExecuteAndInvalidateOldBundle() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let plugin = dir.appendingPathComponent("plugin")
+        try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+        let entry = plugin.appendingPathComponent("main.js")
+        let cache = dir.appendingPathComponent("bundle.json")
+        try "export const base = 40;\nexport const extra = 2;".write(to: plugin.appendingPathComponent("dep.js"), atomically: true, encoding: .utf8)
+        try "export { base as renamed, extra } from './dep.js';".write(to: plugin.appendingPathComponent("bridge.js"), atomically: true, encoding: .utf8)
+        try "import { renamed as n, extra } from './bridge.js';\nexport function result() { return n + extra; }".write(to: entry, atomically: true, encoding: .utf8)
+        _ = try PluginModuleTranspiler.bundleEntryCached(entryURL: entry, pluginDir: plugin, cacheFileURL: cache)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cache)) as? [String: Any])
+        var module = try XCTUnwrap(old["module"] as? [String: Any])
+        module["code"] = "throw Error('旧缓存');"
+        old["version"] = 3
+        old["module"] = module
+        try JSONSerialization.data(withJSONObject: old).write(to: cache)
+        let compiled = try PluginModuleTranspiler.bundleEntryCached(entryURL: entry, pluginDir: plugin, cacheFileURL: cache)
+        let js = try XCTUnwrap(JSContext())
+        js.evaluateScript(compiled.code)
+        XCTAssertNil(js.exception)
+        XCTAssertEqual(js.evaluateScript("globalThis.__exports.result()")?.toInt32(), 42)
+        XCTAssertNil(js.exception)
+    }
+
+    @MainActor
+    func testShuffleSessionRoundTripWithDuplicateTracksAndLegacyOrder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tracks = [Track(id: "a", name: "第一版"), Track(id: "b", name: "第二首"), Track(id: "a", name: "另一版")]
+        let seed = SavedPlaybackSession(queue: tracks, currentIndex: 1, positionSeconds: 2, shuffle: true, repeatMode: .off, order: [1, 2, 0])
+        let player = PlayerEngine(cacheDir: dir)
+        player.restoreSession(seed)
+        let json = try JSONEncoder().encode(XCTUnwrap(player.exportSession()))
+        let restored = PlayerEngine(cacheDir: dir)
+        restored.restoreSession(try JSONDecoder().decode(SavedPlaybackSession.self, from: json))
+        XCTAssertEqual(restored.currentTrack?.name, "另一版")
+        XCTAssertEqual(restored.adjacentTrack(step: 1)?.name, "第一版")
+        restored.setShuffle(false)
+        XCTAssertEqual(restored.orderedQueue.map(\.name), tracks.map(\.name))
+        XCTAssertEqual(restored.currentOrderIndex, 2)
+        for order: [Int]? in [nil, [0, 0, 2], [0, 1, 8], [1]] {
+            var legacy = seed
+            legacy.order = order
+            restored.restoreSession(try JSONDecoder().decode(SavedPlaybackSession.self, from: JSONEncoder().encode(legacy)))
+            XCTAssertEqual(restored.order, [0, 1, 2])
+            XCTAssertEqual(restored.currentTrack?.name, "第二首")
+        }
+    }
+
+    @MainActor
+    func testOfflineBilingualLyricsAndTrailingBoundaryRoundTrip() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = LocalMusicSource(dataDir: dir)
+        let wav = dir.appendingPathComponent("original.wav")
+        try Self.writeTestWAV(to: wav)
+        let track = Track(id: "download", source: "offline-test", name: "双语")
+        let existing = source.defaultMusicFolder.appendingPathComponent("双语.mp3")
+        try Data([0]).write(to: existing)
+        let existingLyrics = existing.deletingPathExtension().appendingPathExtension("translation.lrc")
+        try "保留原文件".write(to: existingLyrics, atomically: true, encoding: .utf8)
+        let samples = [RawLyrics(lrc: "[offset:500]\n[00:01][00:10]正文[00:21]", translation: "[00:10.50]译文"),
+                       RawLyrics(lines: [RawLyricLine(start: 10500, text: "正文", translation: "译文")])]
+        for raw in samples {
+            let parts = AppModel.offlineLyrics(raw)
+            let url = try source.storeDownloadedTrack(track: track, tempAudioURL: wav, fileExtension: "wav", lrcText: parts.original, translation: parts.translation, coverData: nil)
+            let loaded = try await source.lyrics(id: url.path)
+            let lines = LyricsEngine.fromSource(loaded)
+            XCTAssertEqual(lines.last?.at, 10.5)
+            XCTAssertEqual(lines.last?.text, "正文")
+            XCTAssertEqual(lines.last?.translation, "译文")
+            if raw.lrc != nil { XCTAssertEqual(lines.map(\.at), [1.5, 10.5]); XCTAssertEqual(lines.last?.end, 21.5) }
+            let engine = PlayerEngine(cacheDir: dir.appendingPathComponent("cache"))
+            engine.localOfflineFileResolver = { _ in url }
+            engine.restoreSession(.init(queue: [track], currentIndex: 0, positionSeconds: 0, shuffle: false, repeatMode: .off))
+            for _ in 0..<100 where !engine.lyricsLoaded { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertEqual(engine.lyrics, lines)
+            engine.stopAndClear()
+            let sidecar = url.deletingPathExtension().appendingPathExtension("translation.lrc")
+            source.removeDownloadedTrack(compositeKey: track.compositeKey)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+            XCTAssertEqual(try String(contentsOf: existingLyrics, encoding: .utf8), "保留原文件")
+        }
+        try "[00:01]旧下载".write(to: wav.deletingPathExtension().appendingPathExtension("lrc"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(LocalMusicSource.sidecarLyrics(for: wav), RawLyrics(lrc: "[00:01]旧下载"))
+    }
+
+    @MainActor
+    func testNaturalQueueEndReplaysButManualPauseAndEmptyRadioDoNotRewind() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("short.wav")
+        try Self.makeTestPCM16WAVData(durationSeconds: 1.3).write(to: file)
+        let track = Track(id: "one", name: "短曲")
+        let player = PlayerEngine(cacheDir: dir)
+        player.volume = 0
+        player.localOfflineFileResolver = { _ in file }
+        defer { player.stopAndClear() }
+        func wait(_ condition: () -> Bool) async throws {
+            for _ in 0..<350 { if condition() { return }; try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertTrue(condition())
+        }
+        player.playQueue([track])
+        try await wait { !player.isPlaying && player.position > 1 }
+        let endedRevision = player.seekRevision
+        player.resume()
+        try await wait { player.isPlaying && player.position > 0.1 && player.position < 0.8 }
+        XCTAssertEqual(player.seekRevision, endedRevision + 1)
+        player.pause()
+        player.seek(to: 1.1)
+        let manualRevision = player.seekRevision
+        player.resume()
+        XCTAssertEqual(player.seekRevision, manualRevision)
+        player.playRadio(name: "空电台", initialTracks: [track]) { [] }
+        try await wait { player.isPlaying && player.position > 0.1 }
+        player.next()
+        let request = try XCTUnwrap(player.radioFetchTask)
+        await request.value
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertNotNil(player.errorMessage)
+        try await wait { !player.isPlaying && player.position > 1 }
+        XCTAssertFalse(player.isLoading)
+    }
+
+    func testBackgroundCacheRejectsPartialOrTruncatedBody() async throws {
+        let payload = Self.makeTestPCM16WAVData(durationSeconds: 0.6)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockAudioStreamURLProtocol.self]
+        for (range, behavior, valid) in [("bytes=0-", MockAudioStreamURLProtocol.Behavior.normal, true), ("bytes=0-14000", .normal, false), ("bytes=0-", .longTruncation, false), ("bytes=0-", .html, false)] {
+            var req = URLRequest(url: URL(string: "https://mock.music.126.net/bg.wav")!)
+            req.setValue(range, forHTTPHeaderField: "Range")
+            MockAudioStreamURLProtocol.configure(payload: payload, supportsByteRange: true, behavior: behavior)
+            let loader = PlayerEngine.BoundedBackgroundDownloader(maxBytes: 1_000_000, fileExtension: "wav")
+            let outcome = try await loader.download(request: req, configuration: cfg)
+            if valid {
+                let url = try XCTUnwrap(outcome?.tempFileURL)
+                defer { try? FileManager.default.removeItem(at: url) }
+                XCTAssertEqual(try Data(contentsOf: url), payload)
+            } else { XCTAssertNil(outcome) }
+        }
+    }
+
+    func testDiskCacheRejectsShortWritesAndDisguisedErrorPages() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let audio = Self.makeTestPCM16WAVData(durationSeconds: 0.3)
+        try audio.write(to: url)
+        XCTAssertFalse(AudioStreamProxy.verifiedCacheFile(url, handle: try FileHandle(forWritingTo: url), bytes: Int64(audio.count + 1)))
+        XCTAssertTrue(AudioStreamProxy.verifiedCacheFile(url, handle: try FileHandle(forWritingTo: url), bytes: Int64(audio.count)))
+        for text in ["   <!DOCTYPE HTML><title>请登录</title>", "{\"error\":\"denied\"}"] {
+            let data = Data(text.utf8)
+            try data.write(to: url)
+            XCTAssertFalse(AudioStreamProxy.verifiedCacheFile(url, handle: try FileHandle(forWritingTo: url), bytes: Int64(data.count)))
+        }
+    }
+
+    func testCDNCappedRangesDecodeFullAudioAndRejectMalformedBounds() async throws {
+        typealias RangeHeader = AudioStreamProxy.ByteRange
+        XCTAssertEqual(RangeHeader("bytes */0"), .unsatisfied(total: 0))
+        XCTAssertEqual(RangeHeader("bytes */300"), .unsatisfied(total: 300))
+        let eof = try XCTUnwrap(RangeHeader("bytes */300"))
+        XCTAssertEqual(eof.eofLength(offset: 300, continuing: true, knownTotal: -1), 300)
+        XCTAssertEqual(eof.eofLength(offset: 320, continuing: false, knownTotal: 300), 300)
+        XCTAssertNil(eof.eofLength(offset: 299, continuing: false, knownTotal: -1))
+        XCTAssertNil(eof.eofLength(offset: 301, continuing: true, knownTotal: -1))
+        XCTAssertNil(eof.eofLength(offset: 300, continuing: false, knownTotal: 350))
+        for invalid in ["bytes 2-1/20", "bytes 1-5/5", "bytes +1-3/5", "bytes *-5/8", "bytes */*", "bytes 0-9223372036854775807/*"] { XCTAssertNil(RangeHeader(invalid)) }
+        let wav = Self.makeTestPCM16WAVData(durationSeconds: 1.2)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockAudioStreamURLProtocol.self]
+        MockAudioStreamURLProtocol.configure(payload: wav, supportsByteRange: true, behavior: .cappedRange)
+        let proxy = AudioStreamProxy(remoteURL: URL(string: "https://mock.music.126.net/capped.wav")!, headers: [:], streamTypeHint: "wav", cacheKey: nil, diskCache: nil, sessionConfiguration: cfg)
+        defer { proxy.invalidate() }
+        let asset = AVURLAsset(url: proxy.makeProxyAssetURL())
+        asset.resourceLoader.setDelegate(proxy, queue: proxy.delegateQueue)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: nil)
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var pcm = Data()
+        while let sample = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            var bytes = Data(count: CMBlockBufferGetDataLength(block))
+            let size = bytes.count
+            let status = bytes.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!) }
+            XCTAssertEqual(status, noErr)
+            pcm.append(bytes)
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertEqual(pcm, Data(wav.dropFirst(44)))
+        XCTAssertGreaterThan(MockAudioStreamURLProtocol.recordedRequestCount(), 5)
+    }
 
     // MARK: - 1. 歌词解析、翻译对齐、逐字均摊与间奏检测测试
 
@@ -990,6 +1187,76 @@ final class MyGoMusicTests: XCTestCase {
         await model.waitUntilStartupReady()
         _ = SearchView().environmentObject(model)
         _ = NowPlayingView().environmentObject(model)
+    }
+
+    @MainActor
+    func testSearchIgnoresLateResponsesAndAllowsRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("plugins/search-test")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let manifest = #"{"id":"search-test","name":"Search Test","main":"index.js","playback":"stream"}"#
+        try manifest.write(to: dir.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        let js = #"""
+        let finish, failedOnce = false;
+        export function search(args) {
+          if (args.query === "retry" && !failedOnce) { failedOnce = true; throw new Error("offline"); }
+          const page = {artists: [{id: args.query, name: args.query}], more: true};
+          if (args.query === "late" || (args.query === "paged" && args.offset > 0)) {
+            return new Promise(resolve => { finish = () => resolve(page); });
+          }
+          return page;
+        }
+        export function suggest(args) {
+          if (args.query === "release" && finish) { finish(); finish = undefined; }
+          return finish ? ["pending"] : [];
+        }
+        """#
+        try js.write(to: dir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        let app = AppModel(baseDataDir: root)
+        app.switchSource(to: "search-test")
+        app.searchKind = .artists
+        let src = try XCTUnwrap(app.source(forID: "search-test"))
+
+        // 测试控制插件回包顺序，不用固定延时猜测请求何时发出。
+        func waitForPending() async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline {
+                if try await src.suggest(query: "status") == ["pending"] { return }
+                await Task.yield()
+            }
+            throw SourceError.message("搜索测试插件未收到待释放的请求")
+        }
+
+        app.searchQuery = "late"
+        let firstPage = Task { await app.performSearch() }
+        try await waitForPending()
+        app.searchQuery = ""
+        _ = try await src.suggest(query: "release")
+        await firstPage.value
+        XCTAssertEqual(app.searchPhase, .idle)
+        XCTAssertEqual(app.searchResult.count, 0)
+
+        app.searchQuery = "paged"
+        await app.performSearch()
+        XCTAssertEqual(app.searchResult.artists?.first?.id, "paged")
+        let more = Task { await app.loadMoreSearch() }
+        try await waitForPending()
+        app.searchQuery = "retry"
+        XCTAssertFalse(app.isLoadingMoreSearch)
+        await app.performSearch()
+        XCTAssertEqual(app.searchPhase, .failed)
+        XCTAssertEqual(app.searchResult.count, 0)
+        await app.performSearch()
+        _ = try await src.suggest(query: "release")
+        await more.value
+        XCTAssertEqual(app.searchPhase, .results)
+        XCTAssertEqual(app.searchResult.artists?.map(\.id), ["retry"])
+        await app.loadMoreSearch()
+        XCTAssertEqual(app.searchResult.more, false, "相同的一页不能无限加载")
+        app.searchKind = .albums
+        XCTAssertEqual(app.searchPhase, .idle)
+        XCTAssertEqual(app.searchResult.count, 0)
     }
 
     @MainActor
@@ -3264,6 +3531,64 @@ final class MyGoMusicTests: XCTestCase {
     }
 
     @MainActor
+    func testLateRadioResponseCannotReplaceNewQueueOrStation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = PlayerEngine(cacheDir: dir)
+        func song(_ id: String) -> Track { Track(id: id, source: "test", name: id) }
+        for switchStation in [false, true] {
+            for empty in [false, true] {
+                let started = expectation(description: "旧电台请求已开始")
+                var reply: CheckedContinuation<[Track], Never>?
+                engine.playRadio(name: "同名电台", initialTracks: [song("A")]) {
+                    await withCheckedContinuation { reply = $0; started.fulfill() }
+                }
+                engine.next()
+                let oldRequest = try XCTUnwrap(engine.radioFetchTask)
+                await fulfillment(of: [started], timeout: 2)
+                if switchStation {
+                    engine.playRadio(name: "同名电台", initialTracks: [song("B")]) { [song("B2")] }
+                    engine.next()
+                } else {
+                    engine.playQueue([song("B")])
+                }
+                let newRequest = engine.radioFetchTask
+                let previousError = engine.errorMessage
+                try XCTUnwrap(reply).resume(returning: empty ? [] : [song("A2")])
+                await oldRequest.value
+                await newRequest?.value
+                XCTAssertEqual(engine.orderedQueue.map(\.id), switchStation ? ["B", "B2"] : ["B"])
+                XCTAssertEqual(engine.currentTrack?.id, switchStation ? "B2" : "B")
+                XCTAssertEqual(engine.errorMessage, previousError)
+            }
+        }
+    }
+
+    @MainActor
+    func testRadioPrefetchAndAdvanceShareOneRequest() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = PlayerEngine(cacheDir: dir)
+        func song(_ id: String) -> Track { Track(id: id, source: "test", name: id) }
+        for pause in [false, true] {
+            var calls = 0
+            engine.playRadio(name: "A", initialTracks: [song("1"), song("2")]) {
+                calls += 1
+                return [song("3")]
+            }
+            engine.next() // 切到第 2 首，同时开始预取。
+            engine.next() // 已到队尾，等同一个请求续播。
+            engine.next()
+            if pause { engine.pause() }
+            let request = try XCTUnwrap(engine.radioFetchTask)
+            await request.value
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(engine.orderedQueue.map(\.id), ["1", "2", "3"])
+            XCTAssertEqual(engine.currentTrack?.id, pause ? "2" : "3")
+        }
+    }
+
+    @MainActor
     func testPlayerEngineSeekSettledLatencyAndAdjacentTrackPreview() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mygo-seek-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -3347,6 +3672,40 @@ final class MyGoMusicTests: XCTestCase {
         XCTAssertTrue(PlayerEngine.shouldProceedWithBackgroundCache(declaredSizeBytes: nil, expectedContentLength: -1))
     }
 
+    func testSignInPersistsPluginAccountBeforeReturning() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for returnsAccount in [true, false] {
+            let id = returnsAccount ? "direct" : "storage-only"
+            let plugin = root.appendingPathComponent("plugins/\(id)")
+            let data = root.appendingPathComponent("data")
+            try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+            try #"{"id":"\#(id)","name":"登录存储测试","main":"index.js"}"#
+                .write(to: plugin.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+            let script = """
+            export function account() { return host.storage.get('session') ? {id:'fixture',name:'测试用户'} : null; }
+            export function signIn() { host.storage.set('session', true); \(returnsAccount ? "return account();" : "") }
+            export function signOut() { host.storage.remove('session'); }
+            """
+            try script.write(to: plugin.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+            let source = try JSPluginSource(pluginDir: plugin, dataRootDir: data)
+            let result = try await source.signIn()
+            // 在创建新实例或析构旧实例前读磁盘，避免将后续的主动保存误判为登录已写入。
+            let file = data.appendingPathComponent("\(id)/storage.json")
+            let snapshot = try? JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: file))
+            XCTAssertEqual(snapshot?["session"], true, id)
+            XCTAssertEqual(result?.id, returnsAccount ? "fixture" : nil, id)
+            let restored = try JSPluginSource(pluginDir: plugin, dataRootDir: data)
+            let restoredAccount = try await restored.account()
+            XCTAssertEqual(restoredAccount?.id, "fixture", id)
+            try await restored.signOut()
+            let afterLogout = try JSPluginSource(pluginDir: plugin, dataRootDir: data)
+            let signedOut = try await afterLogout.account()
+            XCTAssertNil(signedOut, id)
+            withExtendedLifetime(source) {}
+        }
+    }
+
     func testPluginStorageDebouncedPersistenceAndFlushConsistency() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mygo-storage-debounce-\(UUID().uuidString)", isDirectory: true)
@@ -3421,7 +3780,7 @@ final class MyGoMusicTests: XCTestCase {
             AppIconPreset.currentPreset(forAlternateIconName: "AppIcon", bundlePrimaryIconName: "AppIconAppleMusic"),
             .primary
         )
-        XCTAssertEqual(JSPluginSource.appVersion, "0.1.24.8")
+        XCTAssertEqual(JSPluginSource.appVersion, "0.1.24.9")
     }
 
     func testLocalSourceSharedDocumentsScanAndInboxExclusion() async throws {
@@ -3538,6 +3897,196 @@ final class MyGoMusicTests: XCTestCase {
         XCTAssertNil(engine.sleepTimerRemainingSeconds)
         XCTAssertFalse(engine.sleepTimerStopsAfterCurrentTrack)
     }
+
+    // MARK: - 34. 第一批定向修复回归测试（A1 / B4 / D2）
+
+    @MainActor
+    func testArtworkCachedSwiftUIImageReadsMemoryOnlyWhilePlatformImageKeepsDiskFallback() async throws {
+        ArtworkImageLoader.clearMemoryCache()
+        ArtworkImageLoader.clearDiskCacheForTesting()
+        defer {
+            ArtworkImageLoader.clearMemoryCache()
+            ArtworkImageLoader.clearDiskCacheForTesting()
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mygo-art-memonly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 生成一张合法的 32x32 纯色 PNG 写入本地文件
+        let width = 32
+        let height = 32
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.9, green: 0.2, blue: 0.3, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let pngMutable = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(pngMutable, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let pngData = pngMutable as Data
+
+        let remoteURL = "https://mock.example.local/cover-memonly-\(UUID().uuidString).png"
+        let loader = ArtworkImageLoader()
+        await loader.load(
+            rawURLString: remoteURL,
+            pixelSize: 120,
+            extractDominantColor: false,
+            networkFetcher: { req in
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "image/png"]
+                )!
+                return (pngData, resp)
+            },
+            headersProvider: { _ in [:] }
+        )
+        XCTAssertNotNil(ArtworkImageLoader.cachedSwiftUIImage(rawURLString: remoteURL, pixelSize: 120))
+
+        // 清空内存缓存但保留磁盘文件：cachedSwiftUIImage 不得在主线程同步读盘，cachedPlatformImage 保留离线兜底
+        ArtworkImageLoader.clearMemoryCache()
+        XCTAssertNil(ArtworkImageLoader.cachedSwiftUIImage(rawURLString: remoteURL, pixelSize: 120))
+        XCTAssertNotNil(ArtworkImageLoader.cachedPlatformImage(rawURLString: remoteURL, pixelSize: 120))
+    }
+
+    @MainActor
+    func testLargeQueueWritesRespectClearAndReplacementOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = AppModel(baseDataDir: root, deferHeavyStartup: true)
+        await app.waitUntilStartupReady()
+        let queue = (0..<2000).map { Track(id: "s\($0)", source: "local", name: "曲目 \($0)") }
+        let file = root.appendingPathComponent("session.json")
+        app.player.playQueue(queue, start: 1000)
+        app.player.stopAndClear()
+        await app.waitForSessionWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        app.player.playQueue(queue, start: 1000)
+        app.player.stopAndClear()
+        app.player.playQueue([queue[7]], start: 0)
+        await app.waitForSessionWrites()
+        let session = try JSONDecoder().decode(SavedPlaybackSession.self, from: Data(contentsOf: file))
+        XCTAssertEqual(session.queue.map(\.id), [queue[7].id])
+    }
+
+    @MainActor
+    func testForegroundScanKeepsOldIndexAndPublishesLatestFilesystem() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = LocalMusicSource(dataDir: root)
+        let seed = source.defaultMusicFolder.appendingPathComponent("样本.wav")
+        try Self.makeTinyTestWAVData().write(to: seed)
+        await source.rescanAsync()
+        XCTAssertEqual(source.trackCount(), 1)
+        let fm = FileManager.default
+        for index in 0..<1500 {
+            try fm.linkItem(at: seed, to: source.defaultMusicFolder.appendingPathComponent("本地歌曲 \(index).wav"))
+        }
+        let start = Date()
+        let first = source.scheduleRescan()
+        print("1501 首本地曲目，前台投递耗时：\(-start.timeIntervalSinceNow * 1000) 毫秒")
+        XCTAssertEqual(source.trackCount(), 1, "扫描期间应保留可用曲库")
+        try fm.removeItem(at: seed)
+        await source.scheduleRescan().value
+        await first.value
+        XCTAssertEqual(source.trackCount(), 1500)
+        XCTAssertNil(source.track(forFileURL: seed))
+        XCTAssertFalse(source.isScanning())
+    }
+
+    @MainActor
+    func testStopAndClearRemovesPersistedSessionFile() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mygo-clear-session-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let track = Track(id: "s1", source: LocalMusicSource.sourceID, name: "Clear Me")
+        let app = AppModel(baseDataDir: root, deferHeavyStartup: true)
+        await app.waitUntilStartupReady()
+
+        app.player.playQueue([track], start: 0)
+        await app.waitForSessionWrites()
+
+        let sessionFile = root.appendingPathComponent("session.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sessionFile.path), "起播后应持久化 session.json")
+
+        app.player.stopAndClear()
+        await app.waitForSessionWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile.path), "stopAndClear 后必须删除 session.json")
+
+        let reloaded = AppModel(baseDataDir: root, deferHeavyStartup: true)
+        await reloaded.waitUntilStartupReady()
+        XCTAssertNil(reloaded.player.currentTrack)
+        XCTAssertTrue(reloaded.player.orderedQueue.isEmpty)
+    }
+
+    @MainActor
+    func testSlowCommentsResponseCannotOverwriteNewTrackOrClearLoadingState() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mygo-comments-race-\(UUID().uuidString)", isDirectory: true)
+        let pluginsDir = root.appendingPathComponent("plugins", isDirectory: true)
+        let pluginDir = pluginsDir.appendingPathComponent("slow-comments", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let manifest = """
+        {
+          "id": "slow-comments",
+          "name": "Slow Comments",
+          "version": "1.0.0",
+          "main": "index.js",
+          "playback": "stream"
+        }
+        """
+        let script = """
+        export async function comments({ trackId }) {
+          if (trackId === "track-a") {
+            await new Promise((resolve) => setTimeout(resolve, 180));
+            return { comments: [{ id: "ca", author: "A", text: "Old A Comment" }], total: 1, more: false };
+          }
+          await new Promise((resolve) => setTimeout(resolve, 420));
+          return { comments: [{ id: "cb", author: "B", text: "New B Comment" }], total: 1, more: false };
+        }
+        """
+        try manifest.write(to: pluginDir.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        try script.write(to: pluginDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+
+        let app = AppModel(baseDataDir: root, deferHeavyStartup: true)
+        await app.waitUntilStartupReady()
+
+        let trackA = Track(id: "track-a", source: "slow-comments", name: "Song A")
+        let trackB = Track(id: "track-b", source: "slow-comments", name: "Song B")
+
+        // 先发起歌 A 慢评论请求（180ms），50ms 后切歌并立即发起歌 B 请求（420ms）
+        app.player.playTrack([trackA, trackB], at: 0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        app.player.next()
+        try await Task.sleep(nanoseconds: 220_000_000)
+
+        // 此时 ~270ms：歌 A 的 180ms 响应已返回，歌 B 的 420ms 仍在加载中。
+        // 歌 A 不得覆盖评论，也不得把歌 B 的 isLoadingComments 清成 false。
+        XCTAssertTrue(app.isLoadingComments, "旧曲慢评论返回不得清掉新曲正在进行的 loading 状态")
+        XCTAssertTrue(app.currentTrackComments.isEmpty, "旧曲评论不得写入新曲上下文")
+
+        // 等歌 B 完成（总计 ~500ms）
+        try await Task.sleep(nanoseconds: 260_000_000)
+        XCTAssertFalse(app.isLoadingComments)
+        XCTAssertEqual(app.currentTrackComments.map(\.text), ["New B Comment"])
+    }
 }
 
 private final class LockedRequestRecorder: @unchecked Sendable {
@@ -3629,7 +4178,7 @@ private final class MockAudioStreamURLProtocol: URLProtocol, @unchecked Sendable
     enum Behavior {
         case normal
         case stallForever
-        case truncatedEOF
+        case truncatedEOF, cappedRange, longTruncation, html
     }
 
     private static let lock = NSLock()
@@ -3703,7 +4252,7 @@ private final class MockAudioStreamURLProtocol: URLProtocol, @unchecked Sendable
             let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
             let start = Int(parts.first ?? "") ?? 0
             let parsedEnd = (parts.count > 1 && !parts[1].isEmpty) ? (Int(parts[1]) ?? (total - 1)) : (total - 1)
-            let end = min(max(start, parsedEnd), max(0, total - 1))
+            let end = min(max(start, parsedEnd), max(0, total - 1), snapshot.behavior == .cappedRange ? start + 4095 : Int.max)
             if start >= total {
                 statusCode = 416
                 headers["Content-Range"] = "bytes */\(total)"
@@ -3719,6 +4268,7 @@ private final class MockAudioStreamURLProtocol: URLProtocol, @unchecked Sendable
             headers["Content-Length"] = "\(total)"
         }
 
+        if snapshot.behavior == .html { headers["Content-Type"] = "text/html" }
         if let response = HTTPURLResponse(
             url: url,
             statusCode: statusCode,
@@ -3727,8 +4277,8 @@ private final class MockAudioStreamURLProtocol: URLProtocol, @unchecked Sendable
         ) {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         }
-        if snapshot.behavior == .truncatedEOF {
-            let partial = slice.prefix(min(16, slice.count))
+        if snapshot.behavior == .truncatedEOF || snapshot.behavior == .longTruncation {
+            let partial = slice.prefix(min(snapshot.behavior == .truncatedEOF ? 16 : 15000, slice.count))
             if !partial.isEmpty {
                 client?.urlProtocol(self, didLoad: partial)
             }

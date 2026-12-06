@@ -73,7 +73,7 @@ public struct SearchView: View {
                     searchKindChips
                         .mygoOnChange(of: app.searchKind) { _, _ in
                             dismissSearchKeyboard()
-                            if !app.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                            if !app.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Task { await app.performSearch() }
                             }
                         }
@@ -83,20 +83,31 @@ public struct SearchView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
-                        if app.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                        if app.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             recentSearchHistorySection
-                        } else if app.isSearching {
-                            ProgressView(I18n.t("Loading…"))
-                                .frame(maxWidth: .infinity, minHeight: 200)
                         } else {
-                            if !app.searchSuggestions.isEmpty && app.searchResult.count == 0 {
-                                suggestionsSection
-                            }
-                            searchResultsSection
-                            if app.searchResult.more == true {
-                                LoadMoreButton(isLoading: app.isLoadingMoreSearch) {
-                                    dismissSearchKeyboard()
-                                    Task { await app.loadMoreSearch() }
+                            switch app.searchPhase {
+                            case .idle:
+                                if !app.searchSuggestions.isEmpty { suggestionsSection }
+                            case .loading:
+                                ProgressView(I18n.t("Loading…"))
+                                    .frame(maxWidth: .infinity, minHeight: 200)
+                            case .failed:
+                                VStack(spacing: 12) {
+                                    Text(I18n.t("The search failed")).foregroundStyle(.secondary)
+                                    Button(I18n.t("Retry"), action: submitSearch)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 180)
+                            case .results:
+                                if !app.searchSuggestions.isEmpty && app.searchResult.count == 0 {
+                                    suggestionsSection
+                                }
+                                searchResultsSection
+                                if app.searchResult.more == true {
+                                    LoadMoreButton(isLoading: app.isLoadingMoreSearch) {
+                                        dismissSearchKeyboard()
+                                        Task { await app.loadMoreSearch() }
+                                    }
                                 }
                             }
                         }

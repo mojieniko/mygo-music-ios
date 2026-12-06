@@ -20,11 +20,21 @@ let package = Package(
             targets: ["MyGoMusicUI"]
         )
     ],
+    dependencies: [
+        .package(url: "https://github.com/LeoNatan/LNPopupController.git", from: "4.0.0")
+    ],
     targets: [
-        .target(name: "MyGoMusicCore"),
+        .target(name: "MyGoMusicCore", resources: [.copy("Resources/MyGoTypeScript.js")]),
         .target(
             name: "MyGoMusicUI",
-            dependencies: ["MyGoMusicCore"]
+            dependencies: [
+                "MyGoMusicCore",
+                .product(
+                    name: "LNPopupController-Static",
+                    package: "LNPopupController",
+                    condition: .when(platforms: [.iOS])
+                )
+            ]
         ),
         .executableTarget(
             name: "MyGoMusicVerifier",

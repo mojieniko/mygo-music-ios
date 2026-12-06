@@ -47,8 +47,110 @@ fi
 echo "    Found iPhoneOS SDK: ${SDK_PATH}"
 rm -rf "${BUILD_DIR}"
 mkdir -p "${APP_BUNDLE}"
+cp "${SCRIPT_DIR}/Sources/MyGoMusicCore/Resources/MyGoTypeScript.js" "${APP_BUNDLE}/MyGoTypeScript.js"
 
-echo "==> [2/4] 编译 MyGoMusicCore、MyGoMusicUI 与主程序 (${TARGET_TRIPLE})..."
+echo "==> [2/4] 编译第三方依赖 (LNPopupController / LNSystemMarqueeLabel)、MyGoMusicCore、MyGoMusicUI 与主程序 (${TARGET_TRIPLE})..."
+LNPOPUP_CHECKOUT="${SCRIPT_DIR}/.build/checkouts/LNPopupController"
+MARQUEE_CHECKOUT="${SCRIPT_DIR}/.build/checkouts/LNSystemMarqueeLabel"
+if [ ! -d "${LNPOPUP_CHECKOUT}" ] || [ ! -d "${MARQUEE_CHECKOUT}" ]; then
+    echo "    正在解析 Swift Package 依赖 (LNPopupController / LNSystemMarqueeLabel)..."
+    (cd "${SCRIPT_DIR}" && swift package resolve)
+fi
+
+LNPOPUP_INCLUDE="${BUILD_DIR}/lnpopup-include"
+LNPOPUP_OBJS="${BUILD_DIR}/lnpopup-objs"
+mkdir -p "${LNPOPUP_INCLUDE}/LNPopupController" "${LNPOPUP_OBJS}"
+cp -R -L "${LNPOPUP_CHECKOUT}/LNPopupController/include/LNPopupController/." "${LNPOPUP_INCLUDE}/LNPopupController/"
+cat > "${LNPOPUP_INCLUDE}/module.modulemap" << 'MOD_EOF'
+module LNPopupController_ObjC {
+    umbrella "LNPopupController"
+    export *
+}
+MOD_EOF
+
+MARQUEE_INC="${MARQUEE_CHECKOUT}/Sources/LNSystemMarqueeLabel"
+xcrun --sdk iphoneos clang++ \
+    -target "${TARGET_TRIPLE}" \
+    -isysroot "${SDK_PATH}" \
+    -x objective-c++ \
+    -std=gnu++20 \
+    -fobjc-arc \
+    -fmodules \
+    -O2 \
+    -I "${MARQUEE_INC}" \
+    -c "${MARQUEE_INC}/LNSystemMarqueeLabel.mm" \
+    -o "${LNPOPUP_OBJS}/LNSystemMarqueeLabel.o"
+ar rcs "${BUILD_DIR}/libLNSystemMarqueeLabel.a" "${LNPOPUP_OBJS}/LNSystemMarqueeLabel.o"
+
+LNPOPUP_PRIV_ROOT="${LNPOPUP_CHECKOUT}/LNPopupController/LNPopupController/Private"
+LNPOPUP_INC_ARGS=(
+    "-I" "${LNPOPUP_INCLUDE}"
+    "-I" "${MARQUEE_INC}"
+    "-I" "${LNPOPUP_PRIV_ROOT}"
+)
+while IFS= read -r -d '' d; do
+    LNPOPUP_INC_ARGS+=("-I" "$d")
+done < <(find "${LNPOPUP_PRIV_ROOT}" -type d -print0)
+
+LNPOPUP_OBJ_IDX=0
+LNPOPUP_OBJ_FILES=()
+while IFS= read -r -d '' src; do
+    LNPOPUP_OBJ_IDX=$((LNPOPUP_OBJ_IDX + 1))
+    obj="${LNPOPUP_OBJS}/lnp_${LNPOPUP_OBJ_IDX}.o"
+    if [[ "$src" == *.mm ]]; then
+        xcrun --sdk iphoneos clang++ \
+            -target "${TARGET_TRIPLE}" \
+            -isysroot "${SDK_PATH}" \
+            -x objective-c++ \
+            -std=gnu++20 \
+            -fobjc-arc \
+            -fmodules \
+            -O2 \
+            -Wno-unguarded-availability-new \
+            "${LNPOPUP_INC_ARGS[@]}" \
+            -c "$src" \
+            -o "$obj"
+    else
+        xcrun --sdk iphoneos clang \
+            -target "${TARGET_TRIPLE}" \
+            -isysroot "${SDK_PATH}" \
+            -x objective-c \
+            -fobjc-arc \
+            -fmodules \
+            -O2 \
+            -Wno-unguarded-availability-new \
+            "${LNPOPUP_INC_ARGS[@]}" \
+            -c "$src" \
+            -o "$obj"
+    fi
+    LNPOPUP_OBJ_FILES+=("$obj")
+done < <(find "${LNPOPUP_CHECKOUT}/LNPopupController" -path "*/Private/Swift" -prune -o \( -name '*.m' -o -name '*.mm' \) -print0 | sort -z)
+ar rcs "${BUILD_DIR}/libLNPopupController_ObjC.a" "${LNPOPUP_OBJ_FILES[@]}"
+
+xcrun --sdk iphoneos swiftc \
+    -target "${TARGET_TRIPLE}" \
+    -sdk "${SDK_PATH}" \
+    -swift-version 6 \
+    -O -whole-module-optimization \
+    -parse-as-library \
+    -I "${LNPOPUP_INCLUDE}" \
+    -module-name LNPopupController_SwiftPrivate \
+    -emit-module -emit-module-path "${BUILD_DIR}/LNPopupController_SwiftPrivate.swiftmodule" \
+    -emit-library -static -o "${BUILD_DIR}/libLNPopupController_SwiftPrivate.a" \
+    "${LNPOPUP_PRIV_ROOT}/Swift/LNPopupController+SwiftSupport.swift"
+
+xcrun --sdk iphoneos swiftc \
+    -target "${TARGET_TRIPLE}" \
+    -sdk "${SDK_PATH}" \
+    -swift-version 6 \
+    -O -whole-module-optimization \
+    -parse-as-library \
+    -I "${LNPOPUP_INCLUDE}" \
+    -module-name LNPopupController \
+    -emit-module -emit-module-path "${BUILD_DIR}/LNPopupController.swiftmodule" \
+    -emit-library -static -o "${BUILD_DIR}/libLNPopupController.a" \
+    "${LNPOPUP_CHECKOUT}/LNPopupController+Swift/LNPopupController+Swift.swift"
+
 xcrun --sdk iphoneos swiftc \
     -target "${TARGET_TRIPLE}" \
     -sdk "${SDK_PATH}" \
@@ -65,6 +167,7 @@ xcrun --sdk iphoneos swiftc \
     -O -whole-module-optimization \
     -parse-as-library \
     -I "${BUILD_DIR}" \
+    -I "${LNPOPUP_INCLUDE}" \
     -module-name MyGoMusicUI \
     -emit-module -emit-module-path "${BUILD_DIR}/MyGoMusicUI.swiftmodule" \
     -emit-library -static -o "${BUILD_DIR}/libMyGoMusicUI.a" \
@@ -75,8 +178,11 @@ xcrun --sdk iphoneos swiftc \
     -sdk "${SDK_PATH}" \
     -O -parse-as-library \
     -I "${BUILD_DIR}" \
+    -I "${LNPOPUP_INCLUDE}" \
     -L "${BUILD_DIR}" \
-    -lMyGoMusicUI -lMyGoMusicCore \
+    -Xlinker -ObjC \
+    -Xlinker -force_load -Xlinker "${BUILD_DIR}/libLNPopupController_SwiftPrivate.a" \
+    -lMyGoMusicUI -lMyGoMusicCore -lLNPopupController -lLNPopupController_ObjC -lLNSystemMarqueeLabel -lc++ \
     -o "${APP_BUNDLE}/MyGoMusic" \
     "${SCRIPT_DIR}/App/MyGoMusicApp.swift"
 
@@ -102,16 +208,25 @@ SDK_NAME="iphoneos${SDK_VERSION}"
 
 printf "APPL????" > "${APP_BUNDLE}/PkgInfo"
 
-# 编译 AppIcon 与备用桌面图标资源目录（Assets.xcassets -> Assets.car + 主图标 PNG）
-if [ -d "${SCRIPT_DIR}/App/Assets.xcassets" ]; then
-    xcrun actool "${SCRIPT_DIR}/App/Assets.xcassets" \
-        --compile "${APP_BUNDLE}" \
-        --platform iphoneos \
-        --minimum-deployment-target 16.0 \
-        --app-icon "${PRIMARY_ICON_NAME}" \
-        --alternate-app-icon "${ALTERNATE_ICON_NAME}" \
-        --output-partial-info-plist "${BUILD_DIR}/assetcatalog_generated_info.plist" >/dev/null 2>&1 || true
-fi
+# 资源编译或成品校验失败时，保留现有安装包。
+xcrun actool "${SCRIPT_DIR}/App/Assets.xcassets" \
+    --compile "${APP_BUNDLE}" \
+    --platform iphoneos \
+    --minimum-deployment-target 16.0 \
+    --app-icon "${PRIMARY_ICON_NAME}" \
+    --alternate-app-icon "${ALTERNATE_ICON_NAME}" \
+    --output-format human-readable-text \
+    --output-partial-info-plist "${BUILD_DIR}/assetcatalog_generated_info.plist"
+xcrun assetutil --info "${APP_BUNDLE}/Assets.car" > "${BUILD_DIR}/asset-info.json"
+python3 - "${BUILD_DIR}/asset-info.json" "${PRIMARY_ICON_NAME}" "${ALTERNATE_ICON_NAME}" <<'PY_ASSETS'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    names = {entry.get("Name") for entry in json.load(f)}
+missing = {"LibraryTabNote", *sys.argv[2:]} - names
+if missing:
+    sys.exit("❌ 安装包缺少图标资源：" + ", ".join(sorted(missing)))
+PY_ASSETS
 
 python3 - "${APP_BUNDLE}/Info.plist" "${BUILD_DIR}/assetcatalog_generated_info.plist" "${PRIMARY_ICON_NAME}" "${ALTERNATE_ICON_NAME}" "${DISPLAY_NAME}" << 'PY_EOF'
 import os, plistlib, sys

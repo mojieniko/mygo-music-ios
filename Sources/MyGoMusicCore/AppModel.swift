@@ -13,6 +13,10 @@ import UIKit
 import AppKit
 #endif
 
+public enum SearchPhase: Sendable {
+    case idle, loading, results, failed
+}
+
 /// 单个插件的在线检查状态
 public enum PluginUpdateCheckState: Hashable, Sendable {
     case checking
@@ -280,6 +284,7 @@ public enum NowPlayingPane: Int, CaseIterable, Identifiable, Sendable {
 @MainActor
 public final class AppModel: ObservableObject {
     public let baseDataDir: URL
+    private let sessionWrites = DispatchQueue(label: "MyGoMusic.session", qos: .utility)
     public let pluginsDir: URL
     public let pluginDataDir: URL
     public let localSource: LocalMusicSource
@@ -331,7 +336,9 @@ public final class AppModel: ObservableObject {
         pluginSources.filter { settings.pluginUpdates[$0.manifest.id] != nil }.count
     }
     @Published public private(set) var isStartupReady: Bool = true
-    @Published public var activeSourceID: String = "kugou-lite"
+    @Published public var activeSourceID: String = "kugou-lite" {
+        didSet { if oldValue != activeSourceID { invalidateSearch() } }
+    }
     public private(set) var syncInitDurationMs: Double = 0
     public private(set) var deferredStartupDurationMs: Double? = nil
 
@@ -362,15 +369,26 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var commentsHasMore: Bool = false
     @Published public private(set) var isLoadingComments: Bool = false
     @Published public private(set) var isLoadingMoreComments: Bool = false
+    private var commentsGeneration: UInt64 = 0
     @Published public private(set) var timedCaptions: [LyricLine] = []
     @Published public private(set) var liveCaptionsStatus: String = ""
 
     // 搜索状态
-    @Published public var searchQuery: String = ""
-    @Published public var searchKind: SearchKind = .tracks
+    @Published public var searchQuery: String = "" {
+        didSet {
+            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != normalizedSearchQuery {
+                invalidateSearch()
+            }
+        }
+    }
+    private var normalizedSearchQuery: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    @Published public var searchKind: SearchKind = .tracks {
+        didSet { if oldValue != searchKind { invalidateSearch() } }
+    }
     @Published public private(set) var searchResult: SearchResult = SearchResult()
     @Published public private(set) var searchSuggestions: [String] = []
-    @Published public private(set) var isSearching: Bool = false
+    @Published public private(set) var searchPhase: SearchPhase = .idle
+    public var isSearching: Bool { searchPhase == .loading }
     @Published public private(set) var isLoadingMoreSearch: Bool = false
 
     // 插件安装、二维码/提示登录、加入歌单与 WebView 登录状态
@@ -394,6 +412,10 @@ public final class AppModel: ObservableObject {
     public var cachedArtworkImageProvider: ((String?) -> UIImage?)?
     #endif
 
+    private var loginAttempt: JSPluginSource?
+    private var signOutTasks: [String: Task<Void, Never>] = [:]
+    private weak var webSignInOwner: JSPluginSource?
+    private var accountRevision: [String: UInt64] = [:]
     private var webSignInContinuation: CheckedContinuation<String, Error>? = nil
     private let pathMonitor = NWPathMonitor()
     private var foregroundObserver: NSObjectProtocol? = nil
@@ -531,7 +553,7 @@ public final class AppModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isStartupReady else { return }
-                self.localSource.rescan()
+                self.localSource.scheduleRescan()
             }
         }
         #endif
@@ -561,9 +583,7 @@ public final class AppModel: ObservableObject {
             }
         }
         self.player.onSessionChanged = { [weak self] in
-            Task { @MainActor in
-                self?.savePlaybackSession()
-            }
+            self?.savePlaybackSession()
         }
 
         // 监听当前播放曲目变化以加载评论、喜欢状态和播客实时字幕
@@ -575,6 +595,12 @@ public final class AppModel: ObservableObject {
                     self.timedCaptions = []
                     self.liveCaptionsStatus = ""
                     self.captionTask?.cancel()
+                    self.commentsGeneration &+= 1
+                    self.currentTrackComments = []
+                    self.currentTrackCommentTotal = 0
+                    self.commentsHasMore = false
+                    self.isLoadingComments = false
+                    self.isLoadingMoreComments = false
                     if let tr = newTrack {
                         #if canImport(UIKit)
                         await self.updateNowPlayingArtwork(for: tr)
@@ -624,8 +650,8 @@ public final class AppModel: ObservableObject {
         } else {
             // 同步路径（供单元测试与非延迟场景直接完成初始化）
             Self.purgeDemoPluginAndFiles(pluginsDir: self.pluginsDir, localDir: localDir)
-            reloadPlugins()
-            resolveInitialActiveSource()
+            let snapshot = Self.loadPluginSnapshot(pluginsDir: pluginsDir, pluginDataDir: pluginDataDir)
+            applyPluginSnapshot(snapshot, forStartup: true)
             restorePlaybackSessionIfNeeded()
             self.syncInitDurationMs = Double(DispatchTime.now().uptimeNanoseconds - initStartNs) / 1_000_000.0
             Task {
@@ -669,8 +695,7 @@ public final class AppModel: ObservableObject {
         } else {
             effectiveSnapshot = payload.snapshot
         }
-        applyPluginSnapshot(effectiveSnapshot)
-        resolveInitialActiveSource()
+        applyPluginSnapshot(effectiveSnapshot, forStartup: true)
 
         if let session = payload.session, player.currentTrack == nil {
             player.restoreSession(session)
@@ -732,7 +757,9 @@ public final class AppModel: ObservableObject {
         applyPluginSnapshot(snapshot)
     }
 
-    private func applyPluginSnapshot(_ snapshot: PluginDiscoverySnapshot) {
+    private func applyPluginSnapshot(_ snapshot: PluginDiscoverySnapshot, forStartup: Bool = false) {
+        if let id = loginAttempt?.manifest.id, let old = source(forID: id),
+           !snapshot.plugins.contains(where: { $0 === old }) { dismissSignInSheet() }
         var updates = settings.pluginUpdates
         let activeIDs = Set(snapshot.plugins.map(\.manifest.id))
         for p in snapshot.plugins {
@@ -761,29 +788,32 @@ public final class AppModel: ObservableObject {
         self.pluginOrigins = snapshot.origins
         self.pluginLoadFailures = snapshot.failures
         self.pluginSources = snapshot.plugins
+        if forStartup { resolveInitialActiveSource() }
+        // 启动时当前音源由首页刷新查询账号；手动重载仍刷新所有插件。
+        let skipAccountID = forStartup ? activeSourceID : nil
         Task {
-            for p in snapshot.plugins where p.can("account") {
-                if let acc = try? await p.account() {
-                    self.accountsBySource[p.manifest.id] = acc
-                } else {
-                    self.accountsBySource.removeValue(forKey: p.manifest.id)
-                }
+            for p in snapshot.plugins where p.manifest.id != skipAccountID && p.can("account") {
+                let pid = p.manifest.id, revision = self.accountRevision[p.manifest.id]
+                let acc = try? await p.account()
+                guard self.source(forID: pid) === p, self.accountRevision[pid] == revision else { continue }
+                self.accountsBySource[pid] = acc
             }
         }
     }
 
-    private func wirePluginCallbacks(_ p: JSPluginSource) {
+    private func wirePluginCallbacks(_ p: JSPluginSource, forLogin: Bool = false) {
         let pid = p.manifest.id
-        p.onSignInPrompt = { [weak self] prompt in
+        p.onSignInPrompt = { [weak self, weak p] prompt in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let p, (!forLogin || self.loginAttempt === p), self.activeWebSignInRequest == nil else { return }
                 self.signInTargetSourceID = pid
                 self.activeSignInPrompt = prompt
                 self.isSignInSheetPresented = true
             }
         }
-        p.onOpenURL = { url in
+        p.onOpenURL = { [weak p] url in
             Task { @MainActor in
+                guard let p, !p.loginWasDiscarded else { return }
                 #if canImport(UIKit)
                 UIApplication.shared.open(url)
                 #elseif canImport(AppKit)
@@ -791,19 +821,23 @@ public final class AppModel: ObservableObject {
                 #endif
             }
         }
-        p.onWebSignIn = { [weak self] req in
+        p.onWebSignIn = { [weak self, weak p] req in
             try await withCheckedThrowingContinuation { continuation in
                 Task { @MainActor in
-                    guard let self else {
-                        continuation.resume(throwing: SourceError.message("AppModel deallocated"))
+                    guard let self, let p, (!forLogin || self.loginAttempt === p) else {
+                        continuation.resume(throwing: CancellationError())
                         return
                     }
                     if let prev = self.webSignInContinuation {
                         self.webSignInContinuation = nil
                         prev.resume(throwing: SourceError.message("Cancelled"))
                     }
+                    self.webSignInOwner = p
                     self.webSignInContinuation = continuation
                     self.activeWebSignInRequest = req
+                    // 网页接管同一个弹窗，结束后不再露出旧的文字提示。
+                    self.isSignInSheetPresented = false
+                    self.activeSignInPrompt = nil
                 }
             }
         }
@@ -921,14 +955,10 @@ public final class AppModel: ObservableObject {
 
     public func switchSource(to sourceID: String) {
         guard source(forID: sourceID) != nil else { return }
-        searchGeneration &+= 1
-        suggestionGeneration &+= 1
-        isSearching = false
-        searchSuggestions = []
         activeSourceID = sourceID
+        currentAccount = accountsBySource[sourceID]
         settings.source = sourceID
         searchQuery = ""
-        searchResult = SearchResult()
         Task {
             await refreshActiveSource()
         }
@@ -940,51 +970,23 @@ public final class AppModel: ObservableObject {
         let generation = sourceRefreshGeneration
         let src = activeSource
         let srcID = src.info().id
+        let authRevision = accountRevision[srcID]
         isLoadingHome = true
         homeError = nil
 
-        // 第一阶段：并发拉取账号状态与首页区块，拿到首页即刻释放加载遮罩供用户交互
-        async let fetchedAccount: Account? = {
-            guard src.can("account") else { return nil }
-            return try? await src.account()
-        }()
-        async let fetchedHome: Result<Browse?, Error> = {
-            guard src.can("home") else { return .success(nil) }
-            do {
-                return .success(try await src.home())
-            } catch {
-                return .failure(error)
-            }
-        }()
-
-        let (acc, homeOutcome) = await (fetchedAccount, fetchedHome)
-        guard sourceRefreshGeneration == generation, activeSourceID == srcID else { return }
-
-        if src.can("account") {
-            currentAccount = acc
-            if let acc {
-                accountsBySource[srcID] = acc
-            } else {
-                accountsBySource.removeValue(forKey: srcID)
-            }
-        } else {
-            currentAccount = nil
-            accountsBySource.removeValue(forKey: srcID)
-        }
-
+        // 两条请求独立发布，慢账号不应挡住首页或本地资料库。
+        async let accountRefresh: Void = refreshCurrentAccount(src, id: srcID, generation: generation, revision: authRevision)
         var likeCheckPool: [Track] = []
-        switch homeOutcome {
-        case .success(let b):
-            self.homeBrowse = b
-            if let sections = b?.sections {
-                for sec in sections {
-                    if let tracks = sec.tracks {
-                        likeCheckPool.append(contentsOf: tracks)
-                    }
-                }
+        do {
+            let browse = src.can("home") ? try await src.home() : nil
+            guard sourceRefreshGeneration == generation, activeSourceID == srcID else { return }
+            homeBrowse = browse
+            for section in browse?.sections ?? [] {
+                if let tracks = section.tracks { likeCheckPool.append(contentsOf: tracks) }
             }
-        case .failure(let error):
-            self.homeError = error.localizedDescription
+        } catch {
+            guard sourceRefreshGeneration == generation, activeSourceID == srcID else { return }
+            homeError = error.localizedDescription
         }
 
         if src.can("home") {
@@ -1097,6 +1099,15 @@ public final class AppModel: ObservableObject {
         if !likeCheckPool.isEmpty {
             await checkLikes(for: likeCheckPool)
         }
+        await accountRefresh
+    }
+
+    private func refreshCurrentAccount(_ src: MusicSource, id: String, generation: Int, revision: UInt64?) async {
+        let account = src.can("account") ? try? await src.account() : nil
+        guard !Task.isCancelled, sourceRefreshGeneration == generation, activeSourceID == id,
+              accountRevision[id] == revision, source(forID: id) === src else { return }
+        currentAccount = account
+        accountsBySource[id] = account
     }
 
     // MARK: - 喜欢、歌单与评论操作
@@ -1313,9 +1324,9 @@ public final class AppModel: ObservableObject {
             }
 
             // 同步获取歌词并序列化为标准 LRC 文本
-            var lrcText: String? = nil
+            var lyrics: (original: String?, translation: String?) = (nil, nil)
             if src.can("lyrics"), !track.isEpisode, let rawLyrics = try? await src.lyrics(id: track.id) {
-                lrcText = Self.serializeRawLyricsToLRC(rawLyrics)
+                lyrics = Self.offlineLyrics(rawLyrics)
             }
 
             // 下载高清封面落盘
@@ -1336,7 +1347,8 @@ public final class AppModel: ObservableObject {
                 track: track,
                 tempAudioURL: tempAudioFile,
                 fileExtension: extHint,
-                lrcText: lrcText,
+                lrcText: lyrics.original,
+                translation: lyrics.translation,
                 coverData: coverData
             )
             downloadedTrackKeys = localSource.downloadedCompositeKeys()
@@ -1362,21 +1374,19 @@ public final class AppModel: ObservableObject {
         showToast(I18n.t("Removed offline download"))
     }
 
-    private static func serializeRawLyricsToLRC(_ raw: RawLyrics) -> String? {
-        if let lrc = raw.lrc, !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return lrc
+    static func offlineLyrics(_ raw: RawLyrics) -> (original: String?, translation: String?) {
+        guard raw.lines?.isEmpty == false else { return (raw.lrc, raw.translation) }
+        let lines = LyricsEngine.fromSource(raw)
+        func render(_ text: KeyPath<LyricLine, String>) -> String? {
+            let result = lines.compactMap { line -> String? in
+                let value = line[keyPath: text]
+                guard !value.isEmpty else { return nil }
+                let ms = Int64(exactly: (line.at * 1000).rounded()) ?? Int64.max
+                return String(format: "[%02lld:%02lld.%03lld]", ms / 60000, ms / 1000 % 60, ms % 1000) + value
+            }
+            return result.isEmpty ? nil : result.joined(separator: "\n")
         }
-        let parsed = LyricsEngine.fromSource(raw)
-        guard !parsed.isEmpty else { return nil }
-        return parsed.map { line in
-            let secTotal = max(0, line.at)
-            let mins = Int(secTotal) / 60
-            let secs = secTotal - Double(mins * 60)
-            let stamp = String(format: "[%02d:%05.2f]", mins, secs)
-            return line.translation.isEmpty
-                ? "\(stamp)\(line.text)"
-                : "\(stamp)\(line.text)\n\(stamp)\(line.translation)"
-        }.joined(separator: "\n")
+        return (render(\.text), render(\.translation) ?? raw.translation)
     }
 
     public func renamePlaylist(id: String, name: String) async {
@@ -1740,20 +1750,37 @@ public final class AppModel: ObservableObject {
     }
 
     public func loadComments(for track: Track) async {
+        let targetKey = track.compositeKey
+        if let active = player.currentTrack, active.compositeKey != targetKey {
+            return
+        }
+        commentsGeneration &+= 1
+        let gen = commentsGeneration
+
         let sid = track.source ?? activeSourceID
         guard let src = source(forID: sid), src.can("comments") else {
-            currentTrackComments = []
-            currentTrackCommentTotal = 0
-            commentsHasMore = false
+            if commentsGeneration == gen {
+                currentTrackComments = []
+                currentTrackCommentTotal = 0
+                commentsHasMore = false
+            }
             return
         }
         isLoadingComments = true
-        defer { isLoadingComments = false }
+        defer {
+            if commentsGeneration == gen {
+                isLoadingComments = false
+            }
+        }
         if let page = try? await src.comments(trackId: track.id, offset: 0) {
+            guard commentsGeneration == gen,
+                  player.currentTrack == nil || player.currentTrack?.compositeKey == targetKey else {
+                return
+            }
             currentTrackComments = page.comments ?? []
             currentTrackCommentTotal = page.total ?? currentTrackComments.count
             commentsHasMore = page.more == true
-        } else {
+        } else if commentsGeneration == gen {
             commentsHasMore = false
         }
     }
@@ -1762,10 +1789,16 @@ public final class AppModel: ObservableObject {
         guard commentsHasMore, !isLoadingMoreComments, let tr = player.currentTrack else { return }
         let sid = tr.source ?? activeSourceID
         guard let src = source(forID: sid), src.can("comments") else { return }
+        let gen = commentsGeneration
         isLoadingMoreComments = true
-        defer { isLoadingMoreComments = false }
+        defer {
+            if commentsGeneration == gen {
+                isLoadingMoreComments = false
+            }
+        }
         let offset = currentTrackComments.count
         if let page = try? await src.comments(trackId: tr.id, offset: offset),
+           commentsGeneration == gen,
            player.currentTrack?.compositeKey == tr.compositeKey {
             let incoming = page.comments ?? []
             currentTrackComments = Self.appendUnique(currentTrackComments, items: incoming)
@@ -1793,7 +1826,8 @@ public final class AppModel: ObservableObject {
         do {
             try await src.likeComment(trackId: tr.id, commentId: comment.id, on: newLiked)
         } catch {
-            if let revertIdx = currentTrackComments.firstIndex(where: { $0.id == comment.id }) {
+            if player.currentTrack?.compositeKey == tr.compositeKey,
+               let revertIdx = currentTrackComments.firstIndex(where: { $0.id == comment.id }) {
                 currentTrackComments[revertIdx].liked = oldLiked
                 currentTrackComments[revertIdx].likes = oldCount
             }
@@ -1808,6 +1842,7 @@ public final class AppModel: ObservableObject {
         guard let src = source(forID: sid), src.can("postComment") else { return }
         do {
             let newComment = try await src.postComment(trackId: tr.id, text: trimmed)
+            guard player.currentTrack?.compositeKey == tr.compositeKey else { return }
             currentTrackComments.insert(newComment, at: 0)
             currentTrackCommentTotal += 1
         } catch {
@@ -1827,14 +1862,24 @@ public final class AppModel: ObservableObject {
 
     // MARK: - 搜索与账号操作
 
+    private func invalidateSearch() {
+        searchGeneration &+= 1
+        suggestionGeneration &+= 1
+        if searchPhase != .idle { searchPhase = .idle }
+        if isLoadingMoreSearch { isLoadingMoreSearch = false }
+        if searchResult != SearchResult() { searchResult = SearchResult() }
+        if !searchSuggestions.isEmpty { searchSuggestions = [] }
+    }
+
     public func performSearch() async {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = normalizedSearchQuery
         searchGeneration &+= 1
         let generation = searchGeneration
         let source = activeSource
+        isLoadingMoreSearch = false
+        searchResult = SearchResult()
         guard !q.isEmpty, source.can("search") else {
-            isSearching = false
-            searchResult = SearchResult()
+            searchPhase = q.isEmpty ? .idle : .results
             return
         }
         let kind = searchKind
@@ -1845,27 +1890,25 @@ public final class AppModel: ObservableObject {
         if hist.count > 12 { hist = Array(hist.prefix(12)) }
         settings.searchHistory = hist
 
-        isSearching = true
-        defer {
-            if searchGeneration == generation { isSearching = false }
-        }
+        searchPhase = .loading
         do {
             let res = try await source.search(query: q, kind: kind, offset: 0)
-            guard searchGeneration == generation, activeSourceID == source.info().id else { return }
+            guard searchGeneration == generation else { return }
             self.searchResult = res
+            searchPhase = .results
             if let tracks = res.tracks {
                 await checkLikes(for: tracks)
             }
         } catch {
-            if searchGeneration == generation { showToast(I18n.t("The search failed")) }
+            if searchGeneration == generation { searchPhase = .failed }
         }
     }
 
     public func loadMoreSearch() async {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = normalizedSearchQuery
         let source = activeSource
         let kind = searchKind
-        guard !q.isEmpty, searchResult.more == true, !isLoadingMoreSearch, source.can("search") else { return }
+        guard searchPhase == .results, !q.isEmpty, searchResult.more == true, !isLoadingMoreSearch, source.can("search") else { return }
 
         let offset: Int
         switch kind {
@@ -1878,17 +1921,18 @@ public final class AppModel: ObservableObject {
 
         let generation = searchGeneration
         isLoadingMoreSearch = true
-        defer { isLoadingMoreSearch = false }
+        defer {
+            if searchGeneration == generation { isLoadingMoreSearch = false }
+        }
 
         do {
             let next = try await source.search(query: q, kind: kind, offset: offset)
-            guard searchGeneration == generation, activeSourceID == source.info().id else { return }
+            guard searchGeneration == generation else { return }
 
             var merged = searchResult
             let incomingTracks = next.tracks ?? []
             if !incomingTracks.isEmpty {
                 merged.tracks = Self.appendUnique(merged.tracks ?? [], items: incomingTracks)
-                await checkLikes(for: incomingTracks)
             }
             if let albums = next.albums, !albums.isEmpty {
                 merged.albums = Self.appendUnique(merged.albums ?? [], items: albums)
@@ -1902,22 +1946,19 @@ public final class AppModel: ObservableObject {
             if let shows = next.shows, !shows.isEmpty {
                 merged.shows = Self.appendUnique(merged.shows ?? [], items: shows)
             }
-            let gainedAny = !(next.tracks?.isEmpty ?? true)
-                || !(next.albums?.isEmpty ?? true)
-                || !(next.artists?.isEmpty ?? true)
-                || !(next.playlists?.isEmpty ?? true)
-                || !(next.shows?.isEmpty ?? true)
-            merged.more = (next.more == true) && gainedAny
+            merged.more = next.more == true && merged.count > searchResult.count
             self.searchResult = merged
+            if !incomingTracks.isEmpty { await checkLikes(for: incomingTracks) }
         } catch {
-            showToast(I18n.t("The search failed"))
+            if searchGeneration == generation { showToast(I18n.t("The search failed")) }
         }
     }
 
     public func updateSuggestions(for query: String) async {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q == normalizedSearchQuery else { return }
         suggestionGeneration &+= 1
         let generation = suggestionGeneration
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = activeSource
         guard !q.isEmpty, source.can("suggest") else {
             searchSuggestions = []
@@ -1940,41 +1981,45 @@ public final class AppModel: ObservableObject {
     }
 
     public func signIn(toSourceID sourceID: String) async {
-        guard let src = source(forID: sourceID), src.can("signIn") else { return }
+        guard let src = source(forID: sourceID) as? JSPluginSource, src.can("signIn") else { return }
+        if loginAttempt != nil { dismissSignInSheet() }
+        let attempt = JSPluginSource(loginFor: src)
+        wirePluginCallbacks(attempt, forLogin: true)
+        loginAttempt = attempt
         signInTargetSourceID = sourceID
         signInError = nil
         activeSignInPrompt = nil
         isSigningIn = true
-        // 先等待插件选择登录方式：Web 插件会直接打开自己的登录页，扫码插件则由 signInPrompt 再打开提示页。
         isSignInSheetPresented = false
 
         do {
-            let acc = try await src.signIn()
+            if let signingOut = signOutTasks[sourceID] { await signingOut.value }
+            guard loginAttempt === attempt else { return }
+            var account = try await attempt.signIn()
+            guard loginAttempt === attempt else { return }
+            if account == nil { account = try? await attempt.account() }
+            guard loginAttempt === attempt else { return }
+            attempt.acceptLogin()
+            accountRevision[sourceID, default: 0] &+= 1
+            src.flushStorage()
+            loginAttempt = nil
+            if webSignInOwner === attempt { clearWebSignIn() }
             isSigningIn = false
             activeSignInPrompt = nil
-            if let acc {
-                accountsBySource[sourceID] = acc
-                if sourceID == activeSourceID {
-                    currentAccount = acc
-                }
-                isSignInSheetPresented = false
-                showToast(I18n.tf("Signed in as %s", acc.name))
-            } else if let fetched = try? await src.account() {
-                accountsBySource[sourceID] = fetched
-                if sourceID == activeSourceID {
-                    currentAccount = fetched
-                }
-                isSignInSheetPresented = false
-                showToast(I18n.tf("Signed in as %s", fetched.name))
-            } else {
-                isSignInSheetPresented = false
+            isSignInSheetPresented = false
+            if let account {
+                accountsBySource[sourceID] = account
+                if sourceID == activeSourceID { currentAccount = account }
+                showToast(I18n.tf("Signed in as %s", account.name))
             }
-            if sourceID == activeSourceID {
-                await refreshActiveSource()
-            }
+            if sourceID == activeSourceID { await refreshActiveSource() }
         } catch {
+            guard loginAttempt === attempt else { return }
+            loginAttempt = nil
+            attempt.discardLogin()
+            if webSignInOwner === attempt { clearWebSignIn() }
             isSigningIn = false
-            if error.localizedDescription == I18n.t("Sign-in cancelled") { return }
+            activeSignInPrompt = nil
             signInError = error.localizedDescription
             isSignInSheetPresented = true
             showToast(error.localizedDescription)
@@ -1982,14 +2027,28 @@ public final class AppModel: ObservableObject {
     }
 
     public func dismissSignInSheet() {
+        let attempt = loginAttempt
+        loginAttempt = nil
+        attempt?.discardLogin()
         isSignInSheetPresented = false
         isSigningIn = false
         activeSignInPrompt = nil
         signInError = nil
-        cancelWebSignIn()
+        clearWebSignIn()
     }
 
-    public func completeWebSignIn(cookieHeader: String) {
+    private func clearWebSignIn() {
+        webSignInOwner = nil
+        activeWebSignInRequest = nil
+        if let cont = webSignInContinuation {
+            webSignInContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+    }
+
+    public func completeWebSignIn(cookieHeader: String, requestID: String? = nil) {
+        guard requestID == nil || requestID == activeWebSignInRequest?.id else { return }
+        webSignInOwner = nil
         activeWebSignInRequest = nil
         if let cont = webSignInContinuation {
             webSignInContinuation = nil
@@ -1997,12 +2056,9 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func cancelWebSignIn() {
-        activeWebSignInRequest = nil
-        if let cont = webSignInContinuation {
-            webSignInContinuation = nil
-            cont.resume(throwing: SourceError.message(I18n.t("Sign-in cancelled")))
-        }
+    public func cancelWebSignIn(requestID: String? = nil) {
+        guard requestID == nil || requestID == activeWebSignInRequest?.id else { return }
+        dismissSignInSheet()
     }
 
     public func signOutOfActiveSource() async {
@@ -2011,16 +2067,24 @@ public final class AppModel: ObservableObject {
 
     public func signOut(ofSourceID sourceID: String) async {
         guard let src = source(forID: sourceID), src.can("signOut") else { return }
-        do {
-            try await src.signOut()
-            accountsBySource.removeValue(forKey: sourceID)
-            if sourceID == activeSourceID {
-                self.currentAccount = nil
-                await refreshActiveSource()
+        if loginAttempt?.manifest.id == sourceID { dismissSignInSheet() }
+        if let job = signOutTasks[sourceID] { await job.value; return }
+        accountRevision[sourceID, default: 0] &+= 1
+        let job = Task { @MainActor in
+            do {
+                try await src.signOut()
+                guard self.source(forID: sourceID) === src else { return }
+                self.accountRevision[sourceID, default: 0] &+= 1
+                self.accountsBySource.removeValue(forKey: sourceID)
+                if sourceID == self.activeSourceID { self.currentAccount = nil }
+            } catch {
+                self.showToast(I18n.t("Couldn't sign out"))
             }
-        } catch {
-            showToast(I18n.t("Couldn't sign out"))
         }
+        signOutTasks[sourceID] = job
+        await job.value
+        signOutTasks.removeValue(forKey: sourceID)
+        if sourceID == activeSourceID { await refreshActiveSource() }
     }
 
     // MARK: - 插件安装、更新与 Deep Link（mygo-music://install-plugin?repo=owner/repo）
@@ -2858,9 +2922,22 @@ public final class AppModel: ObservableObject {
 
     private func savePlaybackSession() {
         let file = baseDataDir.appendingPathComponent("session.json")
-        if let session = player.exportSession(),
-           let data = try? JSONEncoder().encode(session) {
-            try? data.write(to: file, options: .atomic)
+        let snapshot = player.exportSession()
+        guard snapshot != nil || player.queue.isEmpty else { return }
+        // 保存与删除按捕获顺序落盘，旧队列不能在清空后复活。
+        sessionWrites.async {
+            if let snapshot {
+                guard let data = try? JSONEncoder().encode(snapshot) else { return }
+                try? data.write(to: file, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    func waitForSessionWrites() async {
+        await withCheckedContinuation { continuation in
+            sessionWrites.async { continuation.resume() }
         }
     }
 

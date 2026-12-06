@@ -17,60 +17,135 @@ import QuartzCore
 #if canImport(UIKit)
 import UIKit
 #endif
+#if os(iOS) && canImport(LNPopupController)
+import LNPopupController
+#endif
 #if canImport(AppKit)
 import AppKit
 #endif
 
-/// 全局与阶段过渡共享的封面锚点信息（.cover 大封面 / .lyrics 左上封面 / UIKit 飞入飞出）
-struct NowPlayingHeroArtworkSnapshot: Equatable {
-    var globalRect: CGRect = .zero
-    var cornerRadius: CGFloat = 12
-    var isVisibleInCurrentPane: Bool = false
+enum PopupTransitionArtworkKind {
+    case cover
+    case lyrics
+    case none
 }
 
-/// 跨 UIKit 外壳（NowPlayingModalContainer）与 SwiftUI 播放内页的 0 延迟桥接对象
+#if os(iOS) && canImport(LNPopupController)
+/// 只移动正在显示的位图；页面和歌词列表不参与逐帧布局。
+@MainActor
+final class PaneArtworkFlight {
+    weak var host: UIView?
+    private let image = UIImageView()
+    private weak var destination: LNPopupImageView?
+    private var animator: UIViewPropertyAnimator?
+    private var generation = 0
+    private var target: NowPlayingPane?
+
+    func begin(from source: LNPopupImageView?, to pane: NowPlayingPane) {
+        guard let host, host.window != nil else { cancel(); return }
+        let previous = image.layer.presentation()
+        let inFlight = image.superview === host
+        let sourceLayer = source?.layer.presentation() ?? source?.layer
+        let frame = inFlight ? (previous?.frame ?? image.frame) : sourceLayer.map {
+            (host.layer.presentation() ?? host.layer).convert($0.bounds, from: $0)
+        }
+        let bitmap = inFlight ? image.image : source?.image
+        let scale = (frame?.width ?? 0) / max(1, source?.bounds.width ?? 1)
+        let radius = inFlight ? (previous?.cornerRadius ?? image.layer.cornerRadius) : (source?.cornerRadius ?? 12) * scale
+        cancel()
+        guard let frame, frame.width > 1, let bitmap else { return }
+        image.image = bitmap
+        image.frame = frame
+        image.contentMode = .scaleAspectFill
+        image.clipsToBounds = true
+        image.layer.cornerCurve = .continuous
+        image.layer.cornerRadius = radius
+        image.isUserInteractionEnabled = false
+        image.isAccessibilityElement = false
+        host.addSubview(image)
+        target = pane
+        // 目标在本次布局注册；若导航或曲目抢先替换了目标，不留下悬空的封面。
+        let token = generation
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard let self, self.generation == token, self.destination == nil else { return }
+            self.cancel()
+        }
+    }
+
+    func register(_ view: LNPopupImageView, for pane: NowPlayingPane) {
+        guard target == pane, destination !== view, let host else { return }
+        if animator != nil { cancel(); return }
+        destination?.alpha = 1
+        destination = view
+        view.alpha = 0
+        let token = generation
+        DispatchQueue.main.async { [weak self, weak view, weak host] in
+            guard let self, self.generation == token, self.destination === view else { return }
+            guard let host, let view, view.isDescendant(of: host) else { self.cancel(); return }
+            host.layoutIfNeeded()
+            let end = view.convert(view.bounds, to: host)
+            guard end.width > 1 else { self.cancel(); return }
+            host.bringSubviewToFront(self.image)
+            let animator = UIViewPropertyAnimator(duration: pane == .lyrics ? 0.34 : 0.42, dampingRatio: 0.88) {
+                self.image.frame = end
+                self.image.layer.cornerRadius = view.cornerRadius * end.width / max(1, view.bounds.width)
+            }
+            animator.addCompletion { [weak self] _ in
+                guard let self, self.generation == token else { return }
+                self.cancel()
+            }
+            self.animator = animator
+            animator.startAnimation()
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        if animator?.state == .active { animator?.stopAnimation(true) }
+        animator = nil
+        destination?.alpha = 1
+        destination = nil
+        image.removeFromSuperview()
+        image.image = nil
+        target = nil
+    }
+}
+#endif
+
+/// 跨 UIKit 外壳（NowPlayingPopupContentHostingController）与 SwiftUI 播放内页的 0 延迟桥接对象
 @MainActor
 final class NowPlayingModalBridge: ObservableObject {
-    @Published var hideInnerHeroArtwork: Bool = false
-    /// 展开或回弹结束解锁快照时递增，主动驱动 SwiftUI 上报静止全屏的真实封面坐标
-    @Published var snapshotRefreshTick: Int = 0
     /// 宿主隐藏时置 true，暂停后台歌词滚动、舞台频谱等周期性动效实现零开销常驻复用
     @Published var isHostHidden: Bool = false
     /// 正在执行进出转场时置 true，减少并发重绘抢占 120Hz 转场帧率
     @Published var isTransitioning: Bool = false
-    var currentHeroSnapshot: NowPlayingHeroArtworkSnapshot = .init()
-    /// 在卡片外框正缩在底部或处于动画变形期间冻结快照写入，避免用缩放后的脏坐标污染全屏基准
-    var freezeHeroSnapshotUpdates: Bool = false
-    var canInteractiveDismiss: Bool = true
+    var canInteractiveDismiss: Bool = true {
+        didSet {
+            if oldValue != canInteractiveDismiss {
+                onInteractionPolicyChanged?()
+            }
+        }
+    }
+    /// 进度条或音量条正在拖动时置 true，供宿主拦截交互式下拉误触关闭
+    var isUserScrubbing: Bool = false {
+        didSet {
+            if oldValue != isUserScrubbing {
+                onInteractionPolicyChanged?()
+            }
+        }
+    }
+    var activePopupArtworkKind: PopupTransitionArtworkKind = .cover
+    var onInteractionPolicyChanged: (() -> Void)?
+    #if os(iOS) && canImport(LNPopupController)
+    let paneFlight = PaneArtworkFlight()
+    weak var coverPopupImageView: LNPopupImageView?
+    weak var lyricsPopupImageView: LNPopupImageView?
+    #endif
     var onRequestDismiss: (() -> Void)?
-    /// 当前曲目专辑主色调（由 NowPlayingBackdropView 实时同步，供 UIKit 收拢底卡实心承接，杜绝退场透字）
-    var currentBackdropTint: BackdropRGBColor = .defaultTint
     #if DEBUG
     var onDebugRunLyricsMorph: (() -> Void)?
     #endif
-
-    /// 仅在全屏未缩放、坐标位于安全范围且未冻结时写入封面快照，从源头阻断缩放态 / y<0 脏坐标污染
-    func updateHeroSnapshotIfValid(
-        globalFrame: CGRect,
-        cornerRadius: CGFloat,
-        isHidden: Bool = false,
-        widthRange: ClosedRange<CGFloat>,
-        minXRange: ClosedRange<CGFloat> = 10...CGFloat.greatestFiniteMagnitude,
-        minYRange: ClosedRange<CGFloat> = 36...240
-    ) {
-        guard !isHidden,
-              !freezeHeroSnapshotUpdates,
-              widthRange.contains(globalFrame.width),
-              minXRange.contains(globalFrame.minX),
-              minYRange.contains(globalFrame.minY) else {
-            return
-        }
-        currentHeroSnapshot = NowPlayingHeroArtworkSnapshot(
-            globalRect: globalFrame,
-            cornerRadius: cornerRadius,
-            isVisibleInCurrentPane: true
-        )
-    }
 }
 
 private struct MyGoNowPlayingModalBridgeKey: EnvironmentKey {
@@ -102,43 +177,6 @@ extension EnvironmentValues {
     }
 }
 
-private struct CoverHeroStageRectKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        if next.width > 10 && next.height > 10 {
-            value = next
-        }
-    }
-}
-
-private struct LyricsHeroStageRectKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        if next.width > 10 && next.height > 10 {
-            value = next
-        }
-    }
-}
-
-/// 仅订阅 hideInnerHeroArtwork 局部隐藏封面，避免整棵 NowPlayingView 因外层接棒刷新
-private struct HeroArtworkOuterVisibilityGate<Content: View>: View {
-    @ObservedObject var bridge: NowPlayingModalBridge
-    let localForceHidden: Bool
-    let content: Content
-
-    init(bridge: NowPlayingModalBridge, localForceHidden: Bool, @ViewBuilder content: () -> Content) {
-        self.bridge = bridge
-        self.localForceHidden = localForceHidden
-        self.content = content()
-    }
-
-    var body: some View {
-        content.opacity((bridge.hideInnerHeroArtwork || localForceHidden) ? 0 : 1)
-    }
-}
-
 /// 将宿主显隐态映射为子树的 `mygoIsViewVisible` 环境键，保证常驻隐藏时后台零 GPU/CPU 消耗
 private struct NowPlayingVisibilityScope<Content: View>: View {
     @ObservedObject var bridge: NowPlayingModalBridge
@@ -154,44 +192,6 @@ private struct NowPlayingVisibilityScope<Content: View>: View {
     }
 }
 
-/// 仅订阅快照刷新与解锁事件，在展开/回弹静止后主动同步真实全屏封面坐标，零开销隔离重绘
-private struct HeroSnapshotObserverOverlay: View {
-    @ObservedObject var bridge: NowPlayingModalBridge
-    let globalFrame: CGRect
-    let cornerRadius: CGFloat
-    let isHidden: Bool
-    let widthRange: ClosedRange<CGFloat>
-    var minXRange: ClosedRange<CGFloat> = 10...CGFloat.greatestFiniteMagnitude
-
-    var body: some View {
-        Color.clear
-            .onAppear {
-                publish(globalFrame)
-            }
-            .mygoOnChange(of: globalFrame) { _, newFrame in
-                publish(newFrame)
-            }
-            .mygoOnChange(of: bridge.snapshotRefreshTick) { _, _ in
-                publish(globalFrame)
-            }
-            .mygoOnChange(of: bridge.hideInnerHeroArtwork) { _, hidden in
-                if !hidden {
-                    publish(globalFrame)
-                }
-            }
-    }
-
-    private func publish(_ frame: CGRect) {
-        bridge.updateHeroSnapshotIfValid(
-            globalFrame: frame,
-            cornerRadius: cornerRadius,
-            isHidden: isHidden,
-            widthRange: widthRange,
-            minXRange: minXRange
-        )
-    }
-}
-
 public struct NowPlayingView: View {
     @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -200,7 +200,6 @@ public struct NowPlayingView: View {
     @Environment(\.mygoDismissNowPlaying) private var externalDismissNowPlaying
     @Environment(\.mygoOnNowPlayingCanDismissChanged) private var onCanDismissChanged
 
-    @Namespace private var coverHeroNamespace
     @StateObject private var fallbackModalBridge = NowPlayingModalBridge()
     @State private var newCommentText = ""
     @State private var scrubbingPosition: TimeInterval? = nil
@@ -209,20 +208,7 @@ public struct NowPlayingView: View {
     @State private var showSaveQueueAlert = false
     @State private var saveQueuePlaylistName = ""
 
-    // 「封面 ↔ 歌词」同源实体直飞与错峰文字过渡状态
-    @State private var coverStageRect: CGRect = .zero
-    @State private var lyricsStageRect: CGRect = .zero
-    @State private var isPaneArtworkFlying: Bool = false
-    @State private var transitioningFromPane: NowPlayingPane? = nil
-    @State private var flyingArtworkRect: CGRect = .zero
-    @State private var flyingArtworkCornerRadius: CGFloat = 12
-    @State private var awaitingFlightTarget: NowPlayingPane? = nil
-    @State private var paneFlightToken: Int = 0
-    @State private var coverChromeOpacity: Double = 1.0
-    @State private var lyricsChromeOpacity: Double = 1.0
-    @State private var lyricsContentOffsetY: CGFloat = 0
-
-    private static let stageCoordinateSpaceName = "NowPlayingStageSpace"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let paneTransitionSpring = Animation.spring(
         response: 0.44,
@@ -242,7 +228,6 @@ public struct NowPlayingView: View {
                 ZStack(alignment: .top) {
                     NowPlayingBackdropView(
                         imageURL: app.player.currentTrack?.album.imageUrl,
-                        player: app.player,
                         fogEnabled: app.settings.fog
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -280,6 +265,7 @@ public struct NowPlayingView: View {
         .onAppear {
             onCanDismissChanged?(navPath.isEmpty)
             activeBridge.canInteractiveDismiss = navPath.isEmpty
+            syncModalBridgePaneKind(app.activeNowPlayingPane)
             #if DEBUG
             activeBridge.onDebugRunLyricsMorph = { [self] in
                 Task { @MainActor in
@@ -293,15 +279,15 @@ public struct NowPlayingView: View {
             setIdleTimerDisabled(false)
             onCanDismissChanged?(true)
             activeBridge.canInteractiveDismiss = true
-            isPaneArtworkFlying = false
-            awaitingFlightTarget = nil
+            cancelArtworkFlight()
         }
         .mygoOnChange(of: navPath.count) { _, newCount in
             let canDismiss = (newCount == 0)
             onCanDismissChanged?(canDismiss)
             activeBridge.canInteractiveDismiss = canDismiss
         }
-        .mygoOnChange(of: app.activeNowPlayingPane) { _, _ in
+        .mygoOnChange(of: app.activeNowPlayingPane) { _, newPane in
+            syncModalBridgePaneKind(newPane)
             syncIdleTimerState()
         }
         .mygoOnChange(of: app.player.isPlaying) { _, _ in
@@ -310,7 +296,9 @@ public struct NowPlayingView: View {
         .mygoOnChange(of: scenePhase) { _, _ in
             syncIdleTimerState()
         }
-        .mygoOnChange(of: app.isNowPlayingPresented) { _, _ in
+        .mygoOnChange(of: app.player.currentTrack?.compositeKey) { _, _ in cancelArtworkFlight() }
+        .mygoOnChange(of: app.isNowPlayingPresented) { _, presented in
+            if !presented { cancelArtworkFlight() }
             syncIdleTimerState()
         }
         #if DEBUG
@@ -343,6 +331,17 @@ public struct NowPlayingView: View {
         }
     }
 
+    private func syncModalBridgePaneKind(_ pane: NowPlayingPane) {
+        switch pane {
+        case .cover:
+            activeBridge.activePopupArtworkKind = .cover
+        case .lyrics:
+            activeBridge.activePopupArtworkKind = .lyrics
+        default:
+            activeBridge.activePopupArtworkKind = .none
+        }
+    }
+
     private func syncIdleTimerState() {
         let shouldKeepScreenAwake = (scenePhase == .active)
             && app.isNowPlayingPresented
@@ -371,158 +370,38 @@ public struct NowPlayingView: View {
         }
     }
 
-    /// 统一驱动播放页子面板切换；`.cover <-> .lyrics` 采用 Apple Music 同源实体封面斜飞与错峰文字过渡。
+    private func cancelArtworkFlight() {
+        #if os(iOS) && canImport(LNPopupController)
+        activeBridge.paneFlight.cancel()
+        #endif
+    }
+
     private func switchNowPlayingPane(to targetPane: NowPlayingPane) {
         let current = app.activeNowPlayingPane
         guard current != targetPane else { return }
         if targetPane == .lyrics || targetPane == .stage {
-            app.settings.lyricsStage = (targetPane == .stage)
+            let stage = targetPane == .stage
+            if app.settings.lyricsStage != stage { app.settings.lyricsStage = stage }
         }
-
-        // 若是封面与歌词之间互切，保留退场页播完淡出并零延迟实体封面直飞 + 错峰显影
         if (current == .cover && targetPane == .lyrics) || (current == .lyrics && targetPane == .cover) {
-            paneFlightToken += 1
-            let token = paneFlightToken
-
-            let goingToLyrics = (targetPane == .lyrics)
-            let fallbackCover = estimatedCoverStageRect()
-            let fallbackLyrics = estimatedLyricsStageRect()
-
-            let startRect = goingToLyrics
-                ? (coverStageRect.width > 20 ? coverStageRect : fallbackCover)
-                : (lyricsStageRect.width > 20 ? lyricsStageRect : fallbackLyrics)
-            let targetRect = goingToLyrics
-                ? (lyricsStageRect.width > 20 ? lyricsStageRect : fallbackLyrics)
-                : (coverStageRect.width > 20 ? coverStageRect : fallbackCover)
-            let startRadius: CGFloat = goingToLyrics ? 12 : 16
-
-            // 第 1 拍：先将顶层实体封面稳稳摆在起点，同时在 ZStack 中保留旧面板以播放真正平滑的文字淡出
-            flyingArtworkRect = startRect
-            flyingArtworkCornerRadius = startRadius
-            isPaneArtworkFlying = true
-            transitioningFromPane = current
-            awaitingFlightTarget = targetPane
-
-            if goingToLyrics {
-                lyricsChromeOpacity = 0
-                lyricsContentOffsetY = 18
+            #if os(iOS) && canImport(LNPopupController)
+            if !reduceMotion, !activeBridge.isTransitioning {
+                let source = current == .cover ? activeBridge.coverPopupImageView : activeBridge.lyricsPopupImageView
+                activeBridge.paneFlight.begin(from: source, to: targetPane)
             } else {
-                coverChromeOpacity = 0
+                cancelArtworkFlight()
             }
-
-            // 切换到目标面板
             app.activeNowPlayingPane = targetPane
-
-            // 旧页文案平滑淡出（因 transitioningFromPane 留在 ZStack 里，不再瞬间被销毁）
-            withAnimation(.easeOut(duration: 0.11)) {
-                if goingToLyrics {
-                    coverChromeOpacity = 0
-                } else {
-                    lyricsChromeOpacity = 0
-                    lyricsContentOffsetY = 12
-                }
-            }
-
-            // 紧接下一个 Render Tick 零停顿直飞，不再白白卡停一两帧
-            DispatchQueue.main.async {
-                guard self.paneFlightToken == token else { return }
-                let resolvedTarget: CGRect
-                if goingToLyrics {
-                    resolvedTarget = self.lyricsStageRect.width > 20 ? self.lyricsStageRect : targetRect
-                } else {
-                    resolvedTarget = self.coverStageRect.width > 20 ? self.coverStageRect : targetRect
-                }
-                self.launchPaneArtworkFlight(to: targetPane, targetRect: resolvedTarget, token: token)
-            }
-            return
-        }
-
-        // 切换到其他面板（队列/舞台/评论/专辑墙）：取消飞行并恢复清晰透明度
-        paneFlightToken += 1
-        isPaneArtworkFlying = false
-        transitioningFromPane = nil
-        awaitingFlightTarget = nil
-        coverChromeOpacity = 1.0
-        lyricsChromeOpacity = 1.0
-        lyricsContentOffsetY = 0
-        activeBridge.currentHeroSnapshot.isVisibleInCurrentPane = false
-        withAnimation(Self.paneTransitionSpring) {
-            app.activeNowPlayingPane = targetPane
+            #else
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { app.activeNowPlayingPane = targetPane }
+            #endif
+        } else {
+            cancelArtworkFlight()
+            withAnimation(reduceMotion ? nil : Self.paneTransitionSpring) { app.activeNowPlayingPane = targetPane }
         }
     }
 
-    private func launchPaneArtworkFlight(to targetPane: NowPlayingPane, targetRect: CGRect, token: Int) {
-        guard paneFlightToken == token else { return }
-        // 若同一次切换期间 onPreferenceChange 回传微调更精确槽位，直接随同一弹簧跟进终点
-        let targetRadius: CGFloat = (targetPane == .lyrics) ? 16 : 12
-        let flightSpring: Animation = (targetPane == .lyrics)
-            ? .spring(response: 0.40, dampingFraction: 0.84)
-            : .spring(response: 0.44, dampingFraction: 0.76)
-        let isCorrection = (awaitingFlightTarget == nil)
-        awaitingFlightTarget = nil
-
-        if isCorrection {
-            let delta = hypot(flyingArtworkRect.midX - targetRect.midX, flyingArtworkRect.midY - targetRect.midY)
-                + abs(flyingArtworkRect.width - targetRect.width)
-            guard delta > 2.5 else { return }
-            withAnimation(flightSpring) {
-                self.flyingArtworkRect = targetRect
-                self.flyingArtworkCornerRadius = targetRadius
-            }
-            return
-        }
-
-        // 第 2 拍：100% 不透明实体封面沿斜线带着苹果 Q 弹感直飞落位
-        withAnimation(flightSpring) {
-            self.flyingArtworkRect = targetRect
-            self.flyingArtworkCornerRadius = targetRadius
-        }
-
-        // 错峰文字上浮渐显（等封面缩窄腾出左侧栏后再稳步托出标题与歌词，彻底避免叠压遮字）
-        let chromeDelayNs: UInt64 = (targetPane == .lyrics) ? 175_000_000 : 130_000_000
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: chromeDelayNs)
-            guard paneFlightToken == token else { return }
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                if targetPane == .lyrics {
-                    lyricsChromeOpacity = 1.0
-                    lyricsContentOffsetY = 0
-                } else {
-                    coverChromeOpacity = 1.0
-                }
-            }
-        }
-
-        // 动画落地后清除退场保留层并交还槽位原生 Artwork
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard paneFlightToken == token else { return }
-            transitioningFromPane = nil
-            isPaneArtworkFlying = false
-            coverChromeOpacity = 1.0
-            lyricsChromeOpacity = 1.0
-            lyricsContentOffsetY = 0
-        }
-    }
-
-    private func estimatedCoverStageRect() -> CGRect {
-        let h = max(667, containerSize.height)
-        let baseSide = max(210, min(containerSize.width - 36, round(h * 0.419)))
-        let x = (containerSize.width - baseSide) * 0.5
-        let gapTop = round(h * 0.021)
-        return CGRect(x: x, y: 16 + gapTop, width: baseSide, height: baseSide)
-    }
-
-    private func estimatedLyricsStageRect() -> CGRect {
-        let isRadio = app.player.radioName?.isEmpty == false
-        let topPad: CGFloat = isRadio ? 12 : 8
-        let scale: CGFloat = app.player.isPlaying ? 1.0 : 0.92
-        let baseSide: CGFloat = 96
-        let effSide = baseSide * scale
-        let inset = (baseSide - effSide) / 2
-        // topHeaderBar (~45pt) + VStack spacing (10pt) = ~55pt；左 padding = 22pt
-        return CGRect(x: 22 + inset, y: topPad + 55 + inset, width: effSide, height: effSide)
-    }
+    private var coverArtworkLayout: CoverArtworkLayout { CoverArtworkLayout(container: containerSize) }
 
     #if DEBUG
     private func runDebugLyricsMorphSequence() async {
@@ -547,18 +426,17 @@ public struct NowPlayingView: View {
         return ZStack(alignment: .topLeading) {
             if let track {
                 let isCover = app.activeNowPlayingPane == .cover
-                let showCoverPane = (app.activeNowPlayingPane == .cover) || (transitioningFromPane == .cover)
-                let showLyricsPane = (app.activeNowPlayingPane == .lyrics) || (transitioningFromPane == .lyrics)
+                let showLyricsPane = app.activeNowPlayingPane == .lyrics
                 VStack(spacing: isCover ? 0 : 10) {
                     // 2+3. 独立分层锁定大封面与歌词/非封面面板几何坐标系，消除顶栏切换导致的 41pt 跳变
                     ZStack(alignment: .top) {
-                        if showCoverPane {
+                        if isCover {
                             VStack(spacing: isCover ? 0 : 10) {
                                 HStack {
                                     Spacer()
                                     Capsule()
-                                        .fill(.white.opacity(0.34))
-                                        .frame(width: 36, height: 5)
+                                        .fill(.white.opacity(0.42))
+                                        .frame(width: 38, height: 5)
                                     Spacer()
                                 }
                                 .padding(.top, isCover ? 0 : 4)
@@ -567,7 +445,6 @@ public struct NowPlayingView: View {
                                 .onTapGesture {
                                     performInteractiveDismiss()
                                 }
-                                .opacity(coverChromeOpacity)
 
                                 coverMainView(for: track)
                             }
@@ -576,16 +453,17 @@ public struct NowPlayingView: View {
                             .zIndex(app.activeNowPlayingPane == .cover ? 3 : 2)
                         }
 
-                        if !isCover || showLyricsPane {
+                        if !isCover {
                             VStack(spacing: isRadio ? 14 : 10) {
                                 topHeaderBar(for: track)
                                     .padding(.horizontal, 21)
-                                    .opacity(showLyricsPane && app.activeNowPlayingPane != .stage ? lyricsChromeOpacity : (isCover ? 0 : 1))
 
                                 ZStack {
                                     if showLyricsPane {
-                                        lyricsMainView(for: track, scrubbingPosition: scrubbingPosition)
-                                            .allowsHitTesting(app.activeNowPlayingPane == .lyrics)
+                                        // 歌词占满剩余空间，不让外层栈反复试算列表和封面头的理想尺寸。
+                                        Color.clear.overlay(alignment: .top) {
+                                            lyricsMainView(for: track, scrubbingPosition: scrubbingPosition)
+                                        }
                                     } else if app.activeNowPlayingPane == .stage {
                                         StageVisualizerHostView(
                                             player: app.player,
@@ -634,7 +512,6 @@ public struct NowPlayingView: View {
                         smoke: false,
                         smokeAccent: smokeAccentColor,
                         isCoverMode: isCover,
-                        triBarOpacity: isCover ? coverChromeOpacity : 1.0,
                         availableHeight: max(667, containerSize.height),
                         volume: $app.settings.volume,
                         scrubbingPosition: $scrubbingPosition,
@@ -643,67 +520,17 @@ public struct NowPlayingView: View {
                             switchNowPlayingPane(to: targetPane)
                         }
                     )
-                    .animation(.easeInOut(duration: 0.22), value: isCover)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isCover)
                     .padding(.horizontal, isCover ? 32 : 21)
 
                     if isCover {
                         Spacer(minLength: 0)
                     }
                 }
-                .padding(.top, isCover ? 11 : (isRadio ? 12 : 8))
+                .padding(.top, isCover ? 14 : (isRadio ? 12 : 8))
                 .padding(.bottom, isCover ? 0 : max(28, round(max(667, containerSize.height) * 0.042)))
                 .ignoresSafeArea(.container, edges: isCover ? .bottom : [])
 
-                // 顶层实体共享直飞封面（100% 不透明度跨状态飞跃于大封面正中 <-> 歌词左上角 96x96）
-                if isPaneArtworkFlying && flyingArtworkRect.width > 10 && flyingArtworkRect.height > 10 {
-                    HeroArtworkOuterVisibilityGate(bridge: activeBridge, localForceHidden: false) {
-                        Group {
-                            if let cached = ArtworkImageLoader.cachedSwiftUIImage(rawURLString: track.album.imageUrl, pixelSize: 960)
-                                ?? ArtworkImageLoader.cachedSwiftUIImage(rawURLString: track.album.imageUrl, pixelSize: 160) {
-                                cached
-                                    .resizable()
-                                    .scaledToFill()
-                            } else {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 0).fill(MyGoTheme.placeholderFill)
-                                    Image(systemName: "music.note")
-                                        .font(.system(size: 42, weight: .semibold))
-                                        .foregroundStyle(.secondary.opacity(0.6))
-                                }
-                            }
-                        }
-                        .frame(width: flyingArtworkRect.width, height: flyingArtworkRect.height)
-                        .clipShape(RoundedRectangle(cornerRadius: flyingArtworkCornerRadius, style: .continuous))
-                    }
-                    .background(
-                        GeometryReader { proxy in
-                            let globalFrame = proxy.frame(in: .global)
-                            Color.clear
-                                .onAppear {
-                                    activeBridge.updateHeroSnapshotIfValid(
-                                        globalFrame: globalFrame,
-                                        cornerRadius: flyingArtworkCornerRadius,
-                                        widthRange: 12.01...CGFloat.greatestFiniteMagnitude
-                                    )
-                                }
-                                .mygoOnChange(of: globalFrame) { _, newFrame in
-                                    activeBridge.updateHeroSnapshotIfValid(
-                                        globalFrame: newFrame,
-                                        cornerRadius: flyingArtworkCornerRadius,
-                                        widthRange: 12.01...CGFloat.greatestFiniteMagnitude
-                                    )
-                                }
-                        }
-                    )
-                    .shadow(
-                        color: .black.opacity(app.player.isPlaying ? 0.36 : 0.24),
-                        radius: flyingArtworkCornerRadius > 14 ? 16 : 24,
-                        y: flyingArtworkCornerRadius > 14 ? 8 : 13
-                    )
-                    .position(x: flyingArtworkRect.midX, y: flyingArtworkRect.midY)
-                    .allowsHitTesting(false)
-                    .zIndex(99)
-                }
             } else {
                 Text(I18n.t("Not Playing"))
                     .foregroundStyle(.white.opacity(0.6))
@@ -711,25 +538,6 @@ public struct NowPlayingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea(.container, edges: app.activeNowPlayingPane == .cover ? .bottom : [])
-        .coordinateSpace(name: Self.stageCoordinateSpaceName)
-        .onPreferenceChange(CoverHeroStageRectKey.self) { rect in
-            if rect.width > 10 && app.activeNowPlayingPane == .cover {
-                coverStageRect = rect
-                if awaitingFlightTarget == .cover {
-                    let token = paneFlightToken
-                    launchPaneArtworkFlight(to: .cover, targetRect: rect, token: token)
-                }
-            }
-        }
-        .onPreferenceChange(LyricsHeroStageRectKey.self) { rect in
-            if rect.width > 10 && app.activeNowPlayingPane == .lyrics {
-                lyricsStageRect = rect
-                if awaitingFlightTarget == .lyrics {
-                    let token = paneFlightToken
-                    launchPaneArtworkFlight(to: .lyrics, targetRect: rect, token: token)
-                }
-            }
-        }
     }
 
     // MARK: - 顶部面板切换栏（对应 npTabs / stageStyleButton）
@@ -783,13 +591,13 @@ public struct NowPlayingView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.trailing, 12)
+                    .padding(.trailing, 20)
                 }
                 .mask {
                     HStack(spacing: 0) {
                         Rectangle().fill(.black)
                         LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 14)
+                            .frame(width: 22)
                     }
                 }
 
@@ -1005,8 +813,6 @@ public struct NowPlayingView: View {
         let artists = track.resolvedArtistsForNavigation
         let liked = app.isTrackLiked(track)
         let h = max(667, containerSize.height)
-        // 严格对齐 1206×2622 Apple Music 原版真实全屏比例（左右封面 18pt、下方控件 32pt、底部留足小横条呼吸区）
-        let maxSide = max(210, min(containerSize.width - 36, round(h * 0.419)))
         let gapTopToCover = round(h * 0.021)
         let gapCoverToTitle = round(h * 0.042)
         let gapTitleToProgress = round(h * 0.028)
@@ -1017,13 +823,9 @@ public struct NowPlayingView: View {
 
             CoverPlayerArtworkHeroView(
                 urlString: track.album.imageUrl,
-                side: maxSide,
+                layout: coverArtworkLayout,
                 isPlaying: app.player.isPlaying,
-                heroNamespace: coverHeroNamespace,
-                isMatchedSource: app.activeNowPlayingPane == .cover,
                 modalBridge: activeBridge,
-                isHiddenByPaneFlight: isPaneArtworkFlying,
-                stageSpaceName: Self.stageCoordinateSpaceName,
                 onNext: { app.player.next() },
                 onPrev: { app.player.previous() }
             )
@@ -1080,7 +882,6 @@ public struct NowPlayingView: View {
                 nowPlayingMoreMenuButton(for: track)
             }
             .padding(.horizontal, 32)
-            .opacity(coverChromeOpacity)
 
             Color.clear
                 .frame(height: gapTitleToProgress)
@@ -1098,12 +899,7 @@ public struct NowPlayingView: View {
                 isPlaying: app.player.isPlaying,
                 radioName: app.player.radioName,
                 isLiked: app.isTrackLiked(track),
-                heroNamespace: coverHeroNamespace,
-                isMatchedSource: app.activeNowPlayingPane == .lyrics,
                 modalBridge: activeBridge,
-                isHiddenByPaneFlight: isPaneArtworkFlying,
-                infoOpacity: lyricsChromeOpacity,
-                stageSpaceName: Self.stageCoordinateSpaceName,
                 onLike: {
                     Task { await app.toggleLike(track) }
                 },
@@ -1135,8 +931,6 @@ public struct NowPlayingView: View {
             )
             .padding(.horizontal, 12)
             .clipped()
-            .opacity(lyricsChromeOpacity)
-            .offset(y: lyricsContentOffsetY)
         }
     }
 
@@ -1547,20 +1341,6 @@ public struct NowPlayingView: View {
     }
 }
 
-private struct OptionalHeroMatchedArtworkModifier: ViewModifier {
-    let id: String
-    let namespace: Namespace.ID?
-    var isSource: Bool = true
-
-    func body(content: Content) -> some View {
-        if let namespace {
-            content.matchedGeometryEffect(id: id, in: namespace, properties: .frame, isSource: isSource)
-        } else {
-            content
-        }
-    }
-}
-
 #if os(iOS) && canImport(UIKit)
 /// 方向锁定横向滑动切歌识别器：仅在水平分量显著大于垂直分量时接管手势，
 /// 垂直下拉手势 100% 直接让渡给外层卡片下拉退场控制器，彻底避免大封面区域吞噬下拉手势。
@@ -1632,27 +1412,205 @@ private struct HorizontalOnlyPanOverlay: UIViewRepresentable {
 }
 #endif
 
-/// 独立封装大封面卡片组件，专注水平横滑切歌与 3D 倾角；上报精准舞台坐标与全局屏幕坐标以支撑零重影飞跃过渡。
-private struct CoverPlayerArtworkHeroView: View {
+#if canImport(UIKit)
+@MainActor
+enum MyGoPopupArtworkPlaceholder {
+    /// 生成与深色封面容器统一的占位图，避免无封面或首帧加载时出现透明空框
+    static let image: UIImage = {
+        let size = CGSize(width: 240, height: 240)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            UIColor(white: 0.16, alpha: 1.0).setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let config = UIImage.SymbolConfiguration(pointSize: 72, weight: .semibold)
+            if let note = UIImage(systemName: "music.note", withConfiguration: config)?
+                .withTintColor(UIColor(white: 0.56, alpha: 0.85), renderingMode: .alwaysOriginal) {
+                let iconSize = note.size
+                let origin = CGPoint(
+                    x: (size.width - iconSize.width) * 0.5,
+                    y: (size.height - iconSize.height) * 0.5
+                )
+                note.draw(in: CGRect(origin: origin, size: iconSize))
+            }
+        }
+    }()
+}
+#endif
+
+#if os(iOS) && canImport(LNPopupController)
+private struct LNPopupArtworkView: UIViewRepresentable {
+    enum Slot {
+        case cover
+        case lyrics
+    }
+
     let urlString: String?
+    let pixelSize: Int
     let side: CGFloat
-    let isPlaying: Bool
-    let heroNamespace: Namespace.ID
-    let isMatchedSource: Bool
+    let cornerRadius: CGFloat
+    let shadowOpacity: CGFloat
+    let shadowRadius: CGFloat
+    let shadowOffsetY: CGFloat
+    let slot: Slot
     let modalBridge: NowPlayingModalBridge
-    let isHiddenByPaneFlight: Bool
-    let stageSpaceName: String
+    let headersProvider: @MainActor (URL) -> [String: String]
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> LNPopupImageView {
+        let imageView = LNPopupImageView()
+        imageView.contentMode = .scaleAspectFill
+        imageView.clipsToBounds = false
+        apply(to: imageView, coordinator: context.coordinator)
+        return imageView
+    }
+
+    func updateUIView(_ uiView: LNPopupImageView, context: Context) {
+        apply(to: uiView, coordinator: context.coordinator)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: LNPopupImageView, context: Context) -> CGSize? {
+        CGSize(width: side, height: side)
+    }
+
+    @MainActor
+    private func apply(to imageView: LNPopupImageView, coordinator: Coordinator) {
+        switch slot {
+        case .cover:
+            modalBridge.coverPopupImageView = imageView
+        case .lyrics:
+            modalBridge.lyricsPopupImageView = imageView
+        }
+
+        modalBridge.paneFlight.register(imageView, for: slot == .cover ? .cover : .lyrics)
+        let style = Coordinator.StyleSignature(
+            cornerRadius: cornerRadius,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowOffsetY: shadowOffsetY
+        )
+        // 首次构建必须初始化样式；其余更新仅在非弹窗转场期间且参数确实变化时才写入，防止干扰 LNPopupController 转场接管
+        if coordinator.appliedStyle == nil || (!modalBridge.isTransitioning && coordinator.appliedStyle != style) {
+            coordinator.appliedStyle = style
+            if abs(imageView.cornerRadius - cornerRadius) > 0.05 {
+                imageView.cornerRadius = cornerRadius
+            }
+            let shadow = NSShadow()
+            shadow.shadowColor = UIColor.black.withAlphaComponent(shadowOpacity)
+            shadow.shadowBlurRadius = shadowRadius
+            shadow.shadowOffset = CGSize(width: 0, height: shadowOffsetY)
+            imageView.shadow = shadow
+        }
+
+        coordinator.loadIfNeeded(
+            urlString: urlString,
+            pixelSize: pixelSize,
+            into: imageView,
+            headersProvider: headersProvider
+        )
+    }
+
+    @MainActor
+    final class Coordinator {
+        struct StyleSignature: Equatable {
+            let cornerRadius: CGFloat
+            let shadowOpacity: CGFloat
+            let shadowRadius: CGFloat
+            let shadowOffsetY: CGFloat
+        }
+
+        var appliedStyle: StyleSignature?
+        private var currentKey: String?
+        private var loadTask: Task<Void, Never>?
+        private let loader = ArtworkImageLoader()
+
+        func loadIfNeeded(
+            urlString: String?,
+            pixelSize: Int,
+            into imageView: LNPopupImageView,
+            headersProvider: @escaping @MainActor (URL) -> [String: String]
+        ) {
+            let key = "\(urlString ?? "")|\(pixelSize)"
+            if currentKey == key, imageView.image != nil {
+                return
+            }
+            currentKey = key
+            loadTask?.cancel()
+
+            if let cached = ArtworkImageLoader.memoryImage(rawURLString: urlString, pixelSize: pixelSize) {
+                imageView.image = cached
+            } else {
+                imageView.image = MyGoPopupArtworkPlaceholder.image
+            }
+
+            guard let urlString, !urlString.isEmpty else { return }
+            loadTask = Task { @MainActor [weak self, weak imageView] in
+                guard let self else { return }
+                await self.loader.load(
+                    rawURLString: urlString,
+                    pixelSize: pixelSize,
+                    extractDominantColor: false,
+                    headersProvider: headersProvider
+                )
+                guard !Task.isCancelled, self.currentKey == key, let imageView else { return }
+                if let resolved = ArtworkImageLoader.memoryImage(rawURLString: urlString, pixelSize: pixelSize) {
+                    imageView.image = resolved
+                }
+            }
+        }
+    }
+}
+#endif
+
+private struct CoverArtworkLayout {
+    let slotSide: CGFloat
+    let playingSide: CGFloat
+
+    init(container: CGSize) {
+        let height = max(667, container.height)
+        slotSide = max(210, min(container.width - 36, round(height * 0.419)))
+        playingSide = min(slotSide, max(0, container.width) * 0.88)
+    }
+
+    func scale(isPlaying: Bool) -> CGFloat { isPlaying ? 1 : 0.73 }
+}
+
+/// 大封面卡片保留独立的横滑切歌与播放态缩放。
+private struct CoverPlayerArtworkHeroView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mygoImageHeadersProvider) private var headersProvider
+    let urlString: String?
+    let layout: CoverArtworkLayout
+    let isPlaying: Bool
+    let modalBridge: NowPlayingModalBridge
     let onNext: () -> Void
     let onPrev: () -> Void
 
     @State private var swipeOffsetX: CGFloat = 0
 
     var body: some View {
-        HeroArtworkOuterVisibilityGate(bridge: modalBridge, localForceHidden: isHiddenByPaneFlight) {
+        Group {
+            #if os(iOS) && canImport(LNPopupController)
+            LNPopupArtworkView(
+                urlString: urlString,
+                pixelSize: 960,
+                side: layout.playingSide,
+                cornerRadius: 12,
+                shadowOpacity: isPlaying ? 0.36 : 0.24,
+                shadowRadius: isPlaying ? 26 : 16,
+                shadowOffsetY: isPlaying ? 14 : 9,
+                slot: .cover,
+                modalBridge: modalBridge,
+                headersProvider: headersProvider
+            )
+            .frame(width: layout.playingSide, height: layout.playingSide)
+            #else
             ArtworkView(
                 urlString: urlString,
                 pixelSize: 960,
-                size: side,
+                size: layout.playingSide,
                 cornerRadius: 12
             )
             .shadow(
@@ -1660,29 +1618,19 @@ private struct CoverPlayerArtworkHeroView: View {
                 radius: isPlaying ? 26 : 16,
                 y: isPlaying ? 14 : 9
             )
+            #endif
         }
-        .background(
-            GeometryReader { proxy in
-                let stageFrame = proxy.frame(in: .named(stageSpaceName))
-                let globalFrame = proxy.frame(in: .global)
-                let expectedRange = (side - 1.99)...(side + 1.99)
-                HeroSnapshotObserverOverlay(
-                    bridge: modalBridge,
-                    globalFrame: globalFrame,
-                    cornerRadius: 12,
-                    isHidden: isHiddenByPaneFlight,
-                    widthRange: expectedRange
-                )
-                .preference(key: CoverHeroStageRectKey.self, value: stageFrame)
-            }
-        )
-        .scaleEffect(1.0)
+        .scaleEffect(layout.scale(isPlaying: isPlaying))
+        .animation(reduceMotion ? nil : (isPlaying
+            ? .spring(response: 0.59, dampingFraction: 0.575)
+            : .spring(response: 0.425, dampingFraction: 1)), value: isPlaying)
         .offset(x: swipeOffsetX * 0.42)
         .rotation3DEffect(
             .degrees(Double(swipeOffsetX) / 28.0),
             axis: (x: 0, y: 1, z: 0)
         )
-        .animation(.spring(response: 0.44, dampingFraction: 0.76), value: isPlaying)
+        // 保留原占位与手势区域，只改变封面本身的可见尺寸。
+        .frame(width: layout.slotSide, height: layout.slotSide)
         #if os(iOS) && canImport(UIKit)
         .overlay {
             HorizontalOnlyPanOverlay(
@@ -1739,16 +1687,12 @@ private struct CoverPlayerArtworkHeroView: View {
 // MARK: - 封面卡片头部组件（独立封装以隔离手势与局部动画）
 
 private struct NowPlayingCoverHeaderView: View {
+    @Environment(\.mygoImageHeadersProvider) private var headersProvider
     let track: Track
     let isPlaying: Bool
     let radioName: String?
     let isLiked: Bool
-    var heroNamespace: Namespace.ID? = nil
-    var isMatchedSource: Bool = false
     let modalBridge: NowPlayingModalBridge
-    let isHiddenByPaneFlight: Bool
-    let infoOpacity: Double
-    let stageSpaceName: String
     let onLike: () -> Void
     let onNext: () -> Void
     let onPrev: () -> Void
@@ -1759,7 +1703,22 @@ private struct NowPlayingCoverHeaderView: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            HeroArtworkOuterVisibilityGate(bridge: modalBridge, localForceHidden: isHiddenByPaneFlight) {
+            Group {
+                #if os(iOS) && canImport(LNPopupController)
+                LNPopupArtworkView(
+                    urlString: track.album.imageUrl,
+                    pixelSize: 960,
+                    side: 96,
+                    cornerRadius: 16,
+                    shadowOpacity: 0.36,
+                    shadowRadius: 16,
+                    shadowOffsetY: 8,
+                    slot: .lyrics,
+                    modalBridge: modalBridge,
+                    headersProvider: headersProvider
+                )
+                .frame(width: 96, height: 96)
+                #else
                 ArtworkView(
                     urlString: track.album.imageUrl,
                     pixelSize: 960,
@@ -1767,22 +1726,8 @@ private struct NowPlayingCoverHeaderView: View {
                     cornerRadius: 16
                 )
                 .shadow(color: .black.opacity(0.36), radius: 16, x: 0, y: 8)
+                #endif
             }
-            .background(
-                GeometryReader { proxy in
-                    let stageFrame = proxy.frame(in: .named(stageSpaceName))
-                    let globalFrame = proxy.frame(in: .global)
-                    HeroSnapshotObserverOverlay(
-                        bridge: modalBridge,
-                        globalFrame: globalFrame,
-                        cornerRadius: 16,
-                        isHidden: isHiddenByPaneFlight,
-                        widthRange: 76...104,
-                        minXRange: 10...80
-                    )
-                    .preference(key: LyricsHeroStageRectKey.self, value: stageFrame)
-                }
-            )
             .rotation3DEffect(
                 .degrees(Double(coverTilt.width / 8)),
                 axis: (x: -coverTilt.height / 20, y: coverTilt.width / 20, z: 0)
@@ -1862,7 +1807,6 @@ private struct NowPlayingCoverHeaderView: View {
 
                 artistInteractiveButton
             }
-            .opacity(infoOpacity)
             Spacer()
 
             Button {
@@ -1875,7 +1819,6 @@ private struct NowPlayingCoverHeaderView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(I18n.t(isLiked ? "Unlike" : "Like"))
-            .opacity(infoOpacity)
         }
     }
 
@@ -1930,12 +1873,12 @@ private struct NowPlayingCoverHeaderView: View {
 
 private struct NowPlayingBottomControlsView: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.mygoIsViewVisible) private var isHostVisible
     @ObservedObject var player: PlayerEngine
     let track: Track
     let smoke: Bool
     var smokeAccent: Color = .white
     var isCoverMode: Bool = false
-    var triBarOpacity: Double = 1.0
     var availableHeight: CGFloat = 780
     @Binding var volume: Double
     @Binding var scrubbingPosition: TimeInterval?
@@ -2022,11 +1965,18 @@ private struct NowPlayingBottomControlsView: View {
             }
 
             // 进度滑块与音频信号路径胶囊
-            progressAndQualitySection(
-                totalDuration: totalDuration,
-                isActivelySmoking: isActivelySmoking,
-                timelinePaused: timelinePaused
-            )
+            Group {
+                if isHostVisible {
+                    progressAndQualitySection(
+                        totalDuration: totalDuration,
+                        isActivelySmoking: isActivelySmoking,
+                        timelinePaused: timelinePaused
+                    )
+                } else {
+                    // 收起完成后只保留原高度；重新展开时直接读取播放时钟。
+                    Color.clear.frame(height: (isCoverMode ? 20 + 3 : 24 + 2) + 18)
+                }
+            }
             .mygoOnChange(of: isActivelySmoking) { _, active in
                 if wasActivelySmoking && !active {
                     trailDrainUntil = Date().addingTimeInterval(1.6)
@@ -2223,7 +2173,6 @@ private struct NowPlayingBottomControlsView: View {
                     .accessibilityLabel(I18n.t("Up Next"))
                 }
                 .padding(.horizontal, 34)
-                .opacity(triBarOpacity)
             }
         }
         #if os(iOS) && canImport(UIKit) && canImport(MediaPlayer)
@@ -2281,14 +2230,11 @@ private struct NowPlayingBottomControlsView: View {
                     waveform: player.currentTrackWaveform,
                     showWaveform: false,
                     activeBandLevel: bandLevel,
-                    onEditingChanged: { editing in
-                        if !editing {
-                            let target = scrubbingPosition ?? player.position
-                            // 先将底层时钟推进到目标值，再清除预览状态，避免松手一帧回跳闪烁
-                            player.seek(to: target)
-                            scrubbingPosition = nil
-                        }
-                    }
+                    onCommit: { target in
+                        player.seek(to: target)
+                        scrubbingPosition = nil
+                    },
+                    onCancel: { scrubbingPosition = nil }
                 )
                 .frame(height: isCoverMode ? 20 : 24)
 
@@ -2437,6 +2383,47 @@ private struct AppleOfficialLosslessShape: Shape {
     }
 }
 
+/// 两个滑杆共用同一把下拉锁；只有正常松手才提交，系统取消时仅撤销预览。
+private struct PlaybackSliderDrag: ViewModifier {
+    @Environment(\.mygoNowPlayingModalBridge) private var modalBridge
+    @Environment(\.scenePhase) private var scenePhase
+    @GestureState private var touching = false
+    @Binding var editing: Bool
+    let width: CGFloat
+    let onBegin: () -> Void
+    let onPreview: (Double) -> Void
+    let onCommit: (Double) -> Void
+    let onCancel: () -> Void
+
+    private func fraction(_ x: CGFloat) -> Double { min(max(Double(x / width), 0), 1) }
+
+    private func finish(at x: CGFloat? = nil) {
+        guard editing else { return }
+        editing = false
+        modalBridge?.isUserScrubbing = false
+        if let x, scenePhase == .active { onCommit(fraction(x)) } else { onCancel() }
+    }
+
+    func body(content: Content) -> some View {
+        content.gesture(DragGesture(minimumDistance: 0)
+            .updating($touching) { _, state, _ in state = true }
+            .onChanged { drag in
+                guard scenePhase == .active else { return }
+                if !editing {
+                    guard modalBridge?.isUserScrubbing != true else { return }
+                    editing = true
+                    modalBridge?.isUserScrubbing = true
+                    onBegin()
+                }
+                onPreview(fraction(drag.location.x))
+            }
+            .onEnded { finish(at: $0.location.x) })
+            .mygoOnChange(of: touching) { _, active in if !active { finish() } }
+            .mygoOnChange(of: scenePhase) { _, phase in if phase != .active { finish() } }
+            .onDisappear { finish() }
+    }
+}
+
 /// 对标 Apple Music 纤细磨砂无球音量滑轨（拖动时柔和膨胀提亮，消除系统 Slider 大白圆球违和感）
 private struct SleekVolumeBarView: View {
     @Binding var value: Double
@@ -2467,23 +2454,12 @@ private struct SleekVolumeBarView: View {
                 isDraggingExternal || isEditing ? nil : .interactiveSpring(response: 0.16, dampingFraction: 0.88),
                 value: value
             )
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        if !isEditing {
-                            isEditing = true
-                            onEditingChanged(true)
-                        }
-                        let ratio = min(max(Double(drag.location.x / width), 0), 1)
-                        value = ratio
-                    }
-                    .onEnded { drag in
-                        let ratio = min(max(Double(drag.location.x / width), 0), 1)
-                        value = ratio
-                        isEditing = false
-                        onEditingChanged(false)
-                    }
-            )
+            .modifier(PlaybackSliderDrag(editing: $isEditing, width: width,
+                onBegin: { onEditingChanged(true) }, onPreview: { value = $0 },
+                onCommit: { value = $0; onEditingChanged(false) }, onCancel: { onEditingChanged(false) }))
+            .accessibilityRepresentation {
+                Slider(value: $value, in: 0...1).accessibilityLabel(I18n.t("Volume"))
+            }
         }
         .frame(height: 28)
     }
@@ -2498,7 +2474,8 @@ private struct ProgressSeekBar: View {
     var waveform: [Float] = []
     var showWaveform: Bool = false
     var activeBandLevel: Float = 0
-    let onEditingChanged: (Bool) -> Void
+    let onCommit: (Double) -> Void
+    let onCancel: () -> Void
     @State private var isEditing = false
 
     private static let waveformBarCount = 56
@@ -2587,24 +2564,12 @@ private struct ProgressSeekBar: View {
             .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isEditing)
             .frame(height: geometry.size.height)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        if !isEditing {
-                            isEditing = true
-                            onEditingChanged(true)
-                        }
-                        value = duration * min(max(gesture.location.x / width, 0), 1)
-                    }
-                    .onEnded { gesture in
-                        value = duration * min(max(gesture.location.x / width, 0), 1)
-                        isEditing = false
-                        onEditingChanged(false)
-                    }
-            )
+            .modifier(PlaybackSliderDrag(editing: $isEditing, width: width,
+                onBegin: {}, onPreview: { value = duration * $0 },
+                onCommit: { onCommit(duration * $0) }, onCancel: onCancel))
             .accessibilityElement()
             .accessibilityRepresentation {
-                Slider(value: $value, in: 0...max(duration, 1), onEditingChanged: onEditingChanged)
+                Slider(value: Binding(get: { value }, set: onCommit), in: 0...max(duration, 1))
                     .accessibilityLabel(I18n.t("Playback progress"))
             }
         }
@@ -3368,6 +3333,7 @@ private struct LyricRowView: View, Equatable {
 
 private struct LyricsScrollView: View {
     @ObservedObject var player: PlayerEngine
+    @Environment(\.mygoIsViewVisible) private var isHostVisible
     let activePane: NowPlayingPane
     let scrubbingPosition: TimeInterval?
     let hotCommentsEnabled: Bool
@@ -3376,9 +3342,8 @@ private struct LyricsScrollView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    // 缓存间奏与演职员行标识，避免高频评估重复正则匹配
+    // 只在热评开启时预计算长间奏。
     @State private var cachedQuiets: [LyricQuiet] = []
-    @State private var cachedCreditFlags: [Bool] = []
 
     // 用户手动拖拽/浏览歌词状态与触觉反馈触发器
     @State private var isUserScrolling: Bool = false
@@ -3387,7 +3352,6 @@ private struct LyricsScrollView: View {
     @State private var layoutAlignmentTask: Task<Void, Never>? = nil
     @State private var lastScrubTargetIndex: Int? = nil
     @State private var seekHapticTrigger: Int = 0
-    @State private var hasAlignedInitialScroll: Bool = false
 
     /// 对标 Apple Music 视觉重心（贴紧上方封面底边展开，下方铺开充分预读歌词）
     private let lyricAnchor = UnitPoint(x: 0.5, y: 0.20)
@@ -3435,8 +3399,7 @@ private struct LyricsScrollView: View {
 
     private func refreshCachedLineMetadata() {
         let lines = player.lyrics
-        cachedCreditFlags = lines.map { LyricsEngine.isCredit($0.text) }
-        if hotCommentsEnabled && !lines.isEmpty {
+        if hotCommentsEnabled && !comments.isEmpty && !lines.isEmpty {
             cachedQuiets = LyricsEngine.quiets(in: lines, trackLength: player.duration, least: 8.0)
         } else {
             cachedQuiets = []
@@ -3444,7 +3407,7 @@ private struct LyricsScrollView: View {
     }
 
     private func scrollToFocus(index targetIndex: Int, proxy: ScrollViewProxy, animated: Bool = true) {
-        guard !player.lyrics.isEmpty else { return }
+        guard isHostVisible, activePane == .lyrics, !player.lyrics.isEmpty else { return }
         let applyScroll = {
             if targetIndex >= 0 && targetIndex < player.lyrics.count {
                 proxy.scrollTo(targetIndex, anchor: lyricAnchor)
@@ -3488,20 +3451,16 @@ private struct LyricsScrollView: View {
             await Task.yield()
             guard !Task.isCancelled, !isUserScrolling, scrubbingPosition == nil, player.lyricsSignature == sig else { return }
             scrollToFocus(index: currentIndex, proxy: proxy, animated: animated)
-
-            // 切页错峰位移及换行文本排版彻底稳态后再复核一次锚点，消除初始定位偏差
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled, !isUserScrolling, scrubbingPosition == nil, player.lyricsSignature == sig else { return }
-            scrollToFocus(index: currentIndex, proxy: proxy, animated: false)
         }
     }
 
     var body: some View {
         let lines = player.lyrics
         let loaded = player.lyricsLoaded
-        let curIdx = currentIndex
+        let position = effectivePosition
+        let curIdx = LyricsEngine.index(in: lines, at: position)
         let interlude = activeQuietComment == nil
-            ? LyricsEngine.activeInterlude(in: lines, at: effectivePosition, currentIndex: curIdx)
+            ? LyricsEngine.activeInterlude(in: lines, at: position, currentIndex: curIdx)
             : nil
 
         ZStack {
@@ -3520,25 +3479,26 @@ private struct LyricsScrollView: View {
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView(showsIndicators: false) {
-                                // 使用精确坐标 VStack（搭配 .equatable() 与近景 4 行模糊限流）保证所有歌词行位置 100% 精准不跳偏
-                                VStack(alignment: .leading, spacing: 14) {
+                                // 行号在同一歌词版本内稳定；每个惰性子项只对应一个滚动目标。
+                                LazyVStack(alignment: .leading, spacing: 14) {
                                     // 歌曲前奏三圆点呼吸引导槽（仅当首句存在 >=2.2s 前奏时挂载）
                                     if let firstAt = lines.first?.at, firstAt >= 2.2 {
                                         let showIntro = (interlude?.insertAfterLineIndex == -1)
                                         AppleMusicInterludeDotsRowView(
                                             window: showIntro ? interlude : nil,
                                             isVisible: showIntro,
-                                            isPlaying: player.isPlaying,
+                                            isPlaying: isHostVisible && player.isPlaying,
                                             scrubbingPosition: scrubbingPosition,
-                                            staticPosition: effectivePosition,
+                                            staticPosition: position,
                                             livePositionProvider: { livePositionSample() },
                                             reduceMotion: reduceMotion
                                         )
                                         .id("interlude-intro")
                                     }
 
-                                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                                        let isCredit = idx < cachedCreditFlags.count ? cachedCreditFlags[idx] : false
+                                    ForEach(lines.indices, id: \.self) { idx in
+                                        let line = lines[idx]
+                                        let isCredit = LyricsEngine.isCredit(line.text)
                                         let pres = LyricsEngine.linePresentation(
                                             index: idx,
                                             currentIndex: curIdx,
@@ -3546,41 +3506,42 @@ private struct LyricsScrollView: View {
                                             isCredit: isCredit,
                                             reduceMotion: reduceMotion
                                         )
-                                        LyricRowView(
-                                            index: idx,
-                                            line: line,
-                                            presentation: pres,
-                                            allowsBlur: abs(idx - curIdx) <= 4 && !isUserScrolling,
-                                            isUserScrolling: isUserScrolling,
-                                            isCredit: isCredit,
-                                            isPlaying: player.isPlaying,
-                                            scrubbingPosition: scrubbingPosition,
-                                            staticPosition: effectivePosition,
-                                            livePositionProvider: { livePositionSample() },
-                                            reduceMotion: reduceMotion,
-                                            onSeek: { targetTime in
-                                                autoSnapTask?.cancel()
-                                                isUserScrolling = false
-                                                seekHapticTrigger &+= 1
-                                                onSeek(targetTime)
-                                                scrollToFocus(index: idx, proxy: proxy, animated: true)
-                                            }
-                                        )
-                                        .equatable()
-                                        .id(idx)
-
-                                        // 句间长间奏三圆点呼吸引导槽（仅挂载在 >=4s 真实间奏行后）
-                                        if idx + 1 < lines.count, lines[idx + 1].at - line.end >= 4.0 {
-                                            let showGapDots = (interlude?.insertAfterLineIndex == idx)
-                                            AppleMusicInterludeDotsRowView(
-                                                window: showGapDots ? interlude : nil,
-                                                isVisible: showGapDots,
-                                                isPlaying: player.isPlaying,
+                                        VStack(alignment: .leading, spacing: 14) {
+                                            LyricRowView(
+                                                index: idx,
+                                                line: line,
+                                                presentation: pres,
+                                                allowsBlur: abs(idx - curIdx) <= 4 && !isUserScrolling,
+                                                isUserScrolling: isUserScrolling,
+                                                isCredit: isCredit,
+                                                isPlaying: isHostVisible && player.isPlaying,
                                                 scrubbingPosition: scrubbingPosition,
-                                                staticPosition: effectivePosition,
+                                                staticPosition: position,
                                                 livePositionProvider: { livePositionSample() },
-                                                reduceMotion: reduceMotion
+                                                reduceMotion: reduceMotion,
+                                                onSeek: { targetTime in
+                                                    autoSnapTask?.cancel()
+                                                    isUserScrolling = false
+                                                    seekHapticTrigger &+= 1
+                                                    onSeek(targetTime)
+                                                    scrollToFocus(index: idx, proxy: proxy, animated: true)
+                                                }
                                             )
+                                            .equatable()
+
+                                            // 句间长间奏三圆点呼吸引导槽（仅挂载在 >=4s 真实间奏行后）
+                                            if idx + 1 < lines.count, lines[idx + 1].at - line.end >= 4.0 {
+                                                let showGapDots = (interlude?.insertAfterLineIndex == idx)
+                                                AppleMusicInterludeDotsRowView(
+                                                    window: showGapDots ? interlude : nil,
+                                                    isVisible: showGapDots,
+                                                    isPlaying: isHostVisible && player.isPlaying,
+                                                    scrubbingPosition: scrubbingPosition,
+                                                    staticPosition: position,
+                                                    livePositionProvider: { livePositionSample() },
+                                                    reduceMotion: reduceMotion
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -3646,32 +3607,21 @@ private struct LyricsScrollView: View {
                                     await Task.yield()
                                     guard !Task.isCancelled, player.seekSettledRevision == settledRev else { return }
                                     scrollToFocus(index: currentIndex, proxy: proxy, animated: false)
-                                    try? await Task.sleep(nanoseconds: 90_000_000)
-                                    guard !Task.isCancelled, player.seekSettledRevision == settledRev, !isUserScrolling else { return }
-                                    scrollToFocus(index: currentIndex, proxy: proxy, animated: false)
                                 }
                             }
-                            .onAppear {
-                                hasAlignedInitialScroll = true
+                            .task(id: player.lyricsSignature) {
                                 refreshCachedLineMetadata()
-                                scheduleReliableAlignment(proxy: proxy, animated: false)
+                                if currentIndex > 0 { scheduleReliableAlignment(proxy: proxy) }
                             }
-                            .mygoOnChange(of: activePane) { _, pane in
-                                guard pane == .lyrics else { return }
-                                isUserScrolling = false
-                                scheduleReliableAlignment(proxy: proxy, animated: false)
+                            .mygoOnChange(of: hotCommentsEnabled) { _, _ in refreshCachedLineMetadata() }
+                            .mygoOnChange(of: comments.isEmpty) { _, _ in refreshCachedLineMetadata() }
+                            .mygoOnChange(of: isHostVisible) { _, visible in
+                                if visible { scheduleReliableAlignment(proxy: proxy) }
                             }
-                            .mygoOnChange(of: player.currentTrack?.id) { _, _ in
-                                refreshCachedLineMetadata()
+                            .onDisappear {
                                 autoSnapTask?.cancel()
                                 seekAlignmentTask?.cancel()
                                 layoutAlignmentTask?.cancel()
-                                isUserScrolling = false
-                                scheduleReliableAlignment(proxy: proxy, animated: false)
-                            }
-                            .mygoOnChange(of: player.lyricsSignature) { _, _ in
-                                refreshCachedLineMetadata()
-                                scheduleReliableAlignment(proxy: proxy, animated: false)
                             }
 
                             // 用户手动滑动浏览时，右下角优雅浮现 iOS 玻璃胶囊「回位」按钮
@@ -4179,10 +4129,8 @@ struct NowPlayingBackdropView: View {
     @Environment(\.mygoIsViewVisible) private var isViewVisible
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.mygoNowPlayingModalBridge) private var externalModalBridge
     @StateObject private var artworkLoader = ArtworkImageLoader()
     let imageURL: String?
-    @ObservedObject var player: PlayerEngine
     let fogEnabled: Bool
     var preview: Bool = false
 
@@ -4198,12 +4146,6 @@ struct NowPlayingBackdropView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea(.all)
             .allowsHitTesting(false)
-            .onAppear {
-                externalModalBridge?.currentBackdropTint = tint
-            }
-            .mygoOnChange(of: tint) { _, newTint in
-                externalModalBridge?.currentBackdropTint = newTint
-            }
             .task(id: imageURL ?? "") {
                 await artworkLoader.load(
                     rawURLString: imageURL,

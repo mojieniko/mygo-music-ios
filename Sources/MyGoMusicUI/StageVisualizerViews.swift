@@ -15,6 +15,7 @@ import AppKit
 public struct StageVisualizerHostView: View {
     @EnvironmentObject private var app: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.mygoIsViewVisible) private var isHostVisible
     @ObservedObject public var player: PlayerEngine
     @StateObject private var coverColorLoader = ArtworkImageLoader()
 
@@ -40,21 +41,23 @@ public struct StageVisualizerHostView: View {
         // 将 GeometryReader 置于 TimelineView 之外，并把 timeline.date 作为显式值传入帧视图，
         // 确保 SwiftUI 不会跳过未引用 context 的惰性重绘，同时直接订阅 PlayerEngine 实现零漏帧 60fps 驱动。
         GeometryReader { geo in
-            let isPaused = (scenePhase != .active) || (!player.isPlaying && scrubbingPosition == nil)
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
-                StageVisualizerFrameView(
-                    frameDate: timeline.date,
-                    player: player,
-                    track: track,
-                    scrubbingPosition: scrubbingPosition,
-                    stageAccent: stageAccent,
-                    canvasSize: geo.size,
-                    hotCommentsEnabled: app.settings.hotComments,
-                    comments: app.currentTrackComments,
-                    stageStyle: app.settings.stageStyle,
-                    stageSparks: app.settings.stageSparks,
-                    onOpenComments: onOpenComments
-                )
+            if isHostVisible {
+                let isPaused = (scenePhase != .active) || (!player.isPlaying && scrubbingPosition == nil)
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
+                    StageVisualizerFrameView(
+                        frameDate: timeline.date,
+                        player: player,
+                        track: track,
+                        scrubbingPosition: scrubbingPosition,
+                        stageAccent: stageAccent,
+                        canvasSize: geo.size,
+                        hotCommentsEnabled: app.settings.hotComments,
+                        comments: app.currentTrackComments,
+                        stageStyle: app.settings.stageStyle,
+                        stageSparks: app.settings.stageSparks,
+                        onOpenComments: onOpenComments
+                    )
+                }
             }
         }
         .task(id: track.album.imageUrl ?? track.id) {

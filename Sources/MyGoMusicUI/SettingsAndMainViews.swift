@@ -6,6 +6,9 @@ import Combine
 import MyGoMusicCore
 #endif
 import SwiftUI
+#if os(iOS) && canImport(LNPopupController)
+import LNPopupController
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -1372,6 +1375,7 @@ public struct MiniPlayerBarView: View {
     @EnvironmentObject private var app: AppModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mygoImageHeadersProvider) private var headersProvider
 
     public let isCompact: Bool
     public var isScrollPaused: Bool = false
@@ -1387,10 +1391,9 @@ public struct MiniPlayerBarView: View {
     @State private var swipePullUpY: CGFloat = 0
     @State private var dragAxisLock: DragAxisLock? = nil
     @State private var didTriggerDragHaptic = false
-    @State private var transitionVisibilityAlpha: Double = 1.0
-    @State private var hideArtworkForHeroFlight: Bool = false
     @State private var landingBounceScale: CGFloat = 1.0
     @State private var landingBounceY: CGFloat = 0.0
+    @State private var canDismissNowPlaying: Bool = true
 
     public init(isCompact: Bool = false, isScrollPaused: Bool = false) {
         self.isCompact = isCompact
@@ -1408,7 +1411,7 @@ public struct MiniPlayerBarView: View {
             // 外框胶囊仅保留极克制的微张力反馈，绝不整体平移撞击旁边圆形搜索按钮
             let shellTensionX = max(-3.5, min(3.5, pagerOffsetX * 0.032))
 
-            HStack(spacing: 8) {
+            let capsuleContent = HStack(spacing: 8) {
                 // 左侧独立裁剪视口 + 右缘微羽化：承载 Apple Music 级三联曲目横滑轨（上一首 / 当前首 / 下一首）
                 GeometryReader { slotGeo in
                     let slotW = max(120, slotGeo.size.width)
@@ -1516,51 +1519,16 @@ public struct MiniPlayerBarView: View {
             }
             .frame(height: barHeight)
             .mygoLiquidGlass(in: capsuleShape, highOcclusion: true)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: MiniPlayerFramePreferenceKey.self,
-                        value: proxy.frame(in: .global)
-                    )
-                }
-            )
             .mygoGeometryGroup()
             .contentShape(capsuleShape)
             .offset(x: shellTensionX, y: min(0, swipePullUpY * 0.28) + landingBounceY)
             .scaleEffect(
                 (swipePullUpY < -12 ? 1.0 + min(0.035, -swipePullUpY / 1400) : 1.0) * landingBounceScale
             )
-            .opacity(transitionVisibilityAlpha)
-            .onReceive(NotificationCenter.default.publisher(for: .mygoMiniPlayerLandingPulse)) { _ in
-                guard !reduceMotion else { return }
-                landingBounceScale = 0.980
-                landingBounceY = 2.0
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.62)) {
-                    landingBounceScale = 1.0
-                    landingBounceY = 0.0
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .mygoMiniPlayerSetTransitionAlpha)) { note in
-                if let pair = note.object as? [Double], pair.count >= 2 {
-                    let targetAlpha = pair[0]
-                    let duration = pair[1]
-                    let shouldHideArtwork = pair.count >= 3 ? (pair[2] > 0.5) : false
-                    hideArtworkForHeroFlight = shouldHideArtwork
-                    if duration <= 0.001 {
-                        transitionVisibilityAlpha = targetAlpha
-                    } else {
-                        withAnimation(.easeOut(duration: duration)) {
-                            transitionVisibilityAlpha = targetAlpha
-                        }
-                    }
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .mygoNowPlayingDidCollapseToMiniBar)) { _ in
-                transitionVisibilityAlpha = 1.0
-                hideArtworkForHeroFlight = false
-            }
             .onTapGesture {
-                app.presentNowPlaying()
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                    app.presentNowPlaying()
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .local)
@@ -1629,7 +1597,9 @@ public struct MiniPlayerBarView: View {
                             }
                             if finalY <= -42 {
                                 MyGoHaptics.impact(.soft)
-                                app.presentNowPlaying()
+                                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                                    app.presentNowPlaying()
+                                }
                             }
                             return
                         }
@@ -1650,6 +1620,12 @@ public struct MiniPlayerBarView: View {
                         }
                     }
             )
+
+            #if os(iOS)
+            capsuleContent
+            #else
+            capsuleContent
+            #endif
         }
     }
 
@@ -1670,23 +1646,12 @@ public struct MiniPlayerBarView: View {
                 size: artworkSlotSize,
                 cornerRadius: artworkRadius
             )
-            .background {
-                if isCurrentSlot {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: MiniPlayerArtworkFramePreferenceKey.self,
-                            value: abs(pagerOffsetX) < 1.0 ? proxy.frame(in: .global) : .zero
-                        )
-                    }
-                }
-            }
             .background(
                 RoundedRectangle(cornerRadius: artworkRadius, style: .continuous)
                     .fill(MyGoTheme.placeholderFill)
                     .shadow(color: .black.opacity(0.16), radius: 4, x: 0, y: 1.5)
             )
             .scaleEffect(isCompact ? 0.94 : 1.0)
-            .opacity(isCurrentSlot && hideArtworkForHeroFlight ? 0.0 : 1.0)
             .mygoGeometryGroup()
 
             VStack(alignment: .leading, spacing: 1.5) {
@@ -1767,6 +1732,18 @@ public struct MiniPlayerBarView: View {
 }
 
 // MARK: - 扫码与引导登录弹窗（对应 internal/app/ui_account.go 中的 openSignIn）
+
+private struct PluginSignInSheetContent: View {
+    @EnvironmentObject private var app: AppModel
+
+    var body: some View {
+        if let request = app.activeWebSignInRequest {
+            WebSignInSheetView(request: request).id(request.id)
+        } else {
+            SignInDialogSheetView()
+        }
+    }
+}
 
 public struct SignInDialogSheetView: View {
     @EnvironmentObject private var app: AppModel
@@ -1884,7 +1861,7 @@ public struct WebSignInSheetView: View {
     public var body: some View {
         NavigationStack {
             EphemeralSignInWebView(request: request, reloadTrigger: reloadTrigger) { cookieHeader in
-                app.completeWebSignIn(cookieHeader: cookieHeader)
+                app.completeWebSignIn(cookieHeader: cookieHeader, requestID: request.id)
             }
             .navigationTitle(I18n.tf("Sign in to %s", request.pluginName ?? request.pluginId ?? "Plugin"))
             #if os(iOS)
@@ -1893,7 +1870,7 @@ public struct WebSignInSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(I18n.t("Cancel")) {
-                        app.cancelWebSignIn()
+                        app.cancelWebSignIn(requestID: request.id)
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
@@ -2066,34 +2043,10 @@ public extension Notification.Name {
     static let mygoOpenHomeDaily = Notification.Name("MyGoOpenHomeDaily")
     static let mygoOpenLibraryTarget = Notification.Name("MyGoOpenLibraryTarget")
     static let mygoOpenHomeTarget = Notification.Name("MyGoOpenHomeTarget")
-    static let mygoNowPlayingDidCollapseToMiniBar = Notification.Name("MyGoNowPlayingDidCollapseToMiniBar")
-    static let mygoMiniPlayerSetTransitionAlpha = Notification.Name("MyGoMiniPlayerSetTransitionAlpha")
-    static let mygoMiniPlayerLandingPulse = Notification.Name("MyGoMiniPlayerLandingPulse")
     #if DEBUG
-    static let mygoDebugDemoDismissMorph = Notification.Name("MyGoDebugDemoDismissMorph")
     static let mygoDebugDemoLyricsMorph = Notification.Name("MyGoDebugDemoLyricsMorph")
     static let mygoDebugSwitchPane = Notification.Name("MyGoDebugSwitchPane")
     #endif
-}
-
-private struct MiniPlayerFramePreferenceKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let candidate = nextValue()
-        if candidate.width > 20 && candidate.height > 20 {
-            value = candidate
-        }
-    }
-}
-
-private struct MiniPlayerArtworkFramePreferenceKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let candidate = nextValue()
-        if candidate.width > 12 && candidate.height > 12 {
-            value = candidate
-        }
-    }
 }
 
 /// 遵循 Apple iOS HIG 与 Apple Music iOS 26 悬浮胶囊规范的底部导航栏尺寸常量
@@ -3240,17 +3193,26 @@ private struct AdaptiveFloatingBottomChrome: View {
     @EnvironmentObject private var app: AppModel
     @ObservedObject var scrollCoordinator: TabBarScrollCoordinator
     @ObservedObject var tabStore: MainTabSelectionStore
+    var includeMiniPlayer: Bool = true
     let onSelectTab: (Int) -> Void
     let onExpandFromCircle: () -> Void
     let onSearchTap: () -> Void
 
     @State private var measuredWidth: CGFloat = 360
 
+    private var shouldHideBottomTabChrome: Bool {
+        #if os(iOS)
+        return false
+        #else
+        return app.isNowPlayingPresented
+        #endif
+    }
+
     var body: some View {
         let selectedTab = tabStore.selectedTab
         let lastPrimaryTab = tabStore.lastPrimaryTab
-        let isMinimized = scrollCoordinator.isMinimized
-        let hasTrack = (app.player.currentTrack != nil)
+        let isMinimized = includeMiniPlayer ? scrollCoordinator.isMinimized : false
+        let hasTrack = includeMiniPlayer && (app.player.currentTrack != nil)
         let isCompactRow = isMinimized && hasTrack
         let isCompactWithoutTrack = isMinimized && !hasTrack
         let rowHeight: CGFloat = isMinimized
@@ -3279,7 +3241,7 @@ private struct AdaptiveFloatingBottomChrome: View {
             : rowHeight
 
         VStack(spacing: FloatingTabBarMetrics.overlaySpacing) {
-            if let toast = app.toastMessage {
+            if includeMiniPlayer, let toast = app.toastMessage {
                 Text(toast)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
@@ -3313,6 +3275,9 @@ private struct AdaptiveFloatingBottomChrome: View {
                     )
                 }
                 .frame(width: measuredWidth, height: rowHeight, alignment: .bottom)
+                .offset(y: shouldHideBottomTabChrome ? 28 : 0)
+                .opacity(shouldHideBottomTabChrome ? 0 : 1)
+                .animation(.easeOut(duration: 0.20), value: shouldHideBottomTabChrome)
 
                 if hasTrack {
                     MiniPlayerBarView(
@@ -3424,1370 +3389,6 @@ private struct AddToPlaylistSheetView: View {
     }
 }
 
-/// 非响应式迷你播放条坐标存储器：底栏收起/展开形变期间静默更新物理落点，不触发 MainView 或各页 Tab 的任何 SwiftUI 刷新
-@MainActor
-private final class MiniPlayerGeometryStore: ObservableObject {
-    var barFrame: CGRect = .zero
-    var artworkFrame: CGRect = .zero
-}
-
-#if os(iOS)
-/// 硬件级 120Hz 「播放页 ↔ 迷你条」真同源双层分离式 UIKit 交互缩放转场宿主
-private struct NowPlayingOverlayHost: View {
-    @ObservedObject var app: AppModel
-    let geometryStore: MiniPlayerGeometryStore
-    let headersProvider: @MainActor (URL) -> [String: String]
-
-    var body: some View {
-        NowPlayingModalContainer(
-            app: app,
-            isPresented: $app.isNowPlayingPresented,
-            geometryStore: geometryStore,
-            headersProvider: headersProvider
-        )
-        .frame(width: 0, height: 0)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
-private struct NowPlayingModalContainer: UIViewRepresentable {
-    @ObservedObject var app: AppModel
-    @Binding var isPresented: Bool
-    let geometryStore: MiniPlayerGeometryStore
-    let headersProvider: @MainActor (URL) -> [String: String]
-
-    final class BridgeAnchorView: UIView {
-        weak var coordinator: Coordinator?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            coordinator?.attachToWindow(window)
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeUIView(context: Context) -> BridgeAnchorView {
-        let anchor = BridgeAnchorView(frame: .zero)
-        anchor.isHidden = true
-        anchor.isUserInteractionEnabled = false
-        anchor.coordinator = context.coordinator
-        context.coordinator.anchorView = anchor
-        return anchor
-    }
-
-    func updateUIView(_ uiView: BridgeAnchorView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.geometryStore = geometryStore
-        context.coordinator.attachToWindow(uiView.window)
-        context.coordinator.syncPresentation(to: isPresented)
-    }
-
-    static func dismantleUIView(_ uiView: BridgeAnchorView, coordinator: Coordinator) {
-        coordinator.detachFromWindow()
-    }
-
-    final class NowPlayingPassthroughView: UIView {
-        weak var hostController: NowPlayingHostController?
-
-        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            guard let host = hostController,
-                  host.coordinator?.isInteractiveForHitTesting == true,
-                  !isHidden,
-                  isUserInteractionEnabled,
-                  alpha > 0.01 else {
-                return nil
-            }
-            return super.hitTest(point, with: event)
-        }
-    }
-
-    final class SolidBackdropGradientView: UIView {
-        override class var layerClass: AnyClass { CAGradientLayer.self }
-        var gradientLayer: CAGradientLayer { layer as! CAGradientLayer }
-
-        func applyTint(_ tint: BackdropRGBColor) {
-            let pair = BackdropFogMath.backdropColors(from: tint)
-            let topColor = UIColor(
-                red: CGFloat(pair.top.r * 0.94),
-                green: CGFloat(pair.top.g * 0.94),
-                blue: CGFloat(pair.top.b * 0.94),
-                alpha: 1.0
-            )
-            let midColor = UIColor(
-                red: CGFloat((pair.top.r + pair.foot.r) * 0.5 * 0.90),
-                green: CGFloat((pair.top.g + pair.foot.g) * 0.5 * 0.90),
-                blue: CGFloat((pair.top.b + pair.foot.b) * 0.5 * 0.90),
-                alpha: 1.0
-            )
-            let footColor = UIColor(
-                red: CGFloat(pair.foot.r * 0.74),
-                green: CGFloat(pair.foot.g * 0.74),
-                blue: CGFloat(pair.foot.b * 0.74),
-                alpha: 1.0
-            )
-            gradientLayer.colors = [topColor.cgColor, midColor.cgColor, footColor.cgColor]
-            gradientLayer.locations = [0.0, 0.45, 1.0]
-            gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
-            gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-        }
-    }
-
-    final class NowPlayingHostController: UIViewController {
-        weak var coordinator: Coordinator?
-        let backdropView = UIView()
-        let cardShadowView = UIView()
-        let cardClipView = UIView()
-        /// 全程 100% 不透明的专辑主色调渐变底卡（在拖拽与退场期间彻底隔绝背后列表与导航栏穿透）
-        let cardSolidBackdropView = SolidBackdropGradientView()
-        /// 退场后半段承接层：将专辑主色平滑过渡至与迷你条一致的高遮蔽实体胶囊底色
-        let cardSolidCapsuleTintView = UIView()
-        let cardGlassView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
-        let morphingMiniHeaderView = UIView()
-        let morphingMiniArtworkView = UIImageView()
-        let morphingMiniPlaceholderIcon = UIImageView()
-        let morphingMiniTitleLabel = UILabel()
-        let morphingMiniSubtitleLabel = UILabel()
-        let morphingMiniPlayPauseIcon = UIImageView()
-        let morphingMiniNextIcon = UIImageView()
-        /// 独立浮在 cardClipView 之上的实心实体专辑封面图层（直接执行 Apple Music 式从大到小缩融飞越，杜绝双影与裁切）
-        let floatingHeroShadowView = UIView()
-        let floatingHeroClipView = UIView()
-        let floatingHeroArtworkView = UIImageView()
-        let floatingHeroPlaceholderIcon = UIImageView()
-        private var morphingMiniHeightConstraint: NSLayoutConstraint?
-        private var lastLaidOutBounds: CGRect = .zero
-
-        override var preferredStatusBarStyle: UIStatusBarStyle {
-            (coordinator?.isInteractiveForHitTesting == true) ? .lightContent : .default
-        }
-
-        override func loadView() {
-            let passthrough = NowPlayingPassthroughView()
-            passthrough.hostController = self
-            passthrough.backgroundColor = .clear
-            self.view = passthrough
-        }
-
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .clear
-
-            backdropView.frame = view.bounds
-            backdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            backdropView.backgroundColor = .black
-            backdropView.alpha = 0
-            backdropView.isUserInteractionEnabled = false
-            view.addSubview(backdropView)
-
-            cardShadowView.frame = view.bounds
-            cardShadowView.backgroundColor = .clear
-            cardShadowView.isUserInteractionEnabled = false
-            cardShadowView.layer.cornerCurve = .continuous
-            cardShadowView.layer.shadowColor = UIColor.black.cgColor
-            cardShadowView.layer.shadowOpacity = 0.0
-            cardShadowView.layer.shadowRadius = 22
-            cardShadowView.layer.shadowOffset = CGSize(width: 0, height: 10)
-            view.addSubview(cardShadowView)
-
-            cardClipView.frame = view.bounds
-            cardClipView.clipsToBounds = true
-            cardClipView.layer.cornerCurve = .continuous
-            cardClipView.backgroundColor = .clear
-            view.addSubview(cardClipView)
-
-            cardSolidBackdropView.frame = cardClipView.bounds
-            cardSolidBackdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            cardSolidBackdropView.alpha = 0
-            cardSolidBackdropView.isUserInteractionEnabled = false
-            cardSolidBackdropView.applyTint(.defaultTint)
-            cardClipView.addSubview(cardSolidBackdropView)
-
-            cardSolidCapsuleTintView.frame = cardClipView.bounds
-            cardSolidCapsuleTintView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            cardSolidCapsuleTintView.backgroundColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0.068, green: 0.068, blue: 0.072, alpha: 0.97)
-                    : UIColor(white: 0.96, alpha: 0.94)
-            }
-            cardSolidCapsuleTintView.alpha = 0
-            cardSolidCapsuleTintView.isUserInteractionEnabled = false
-            cardClipView.addSubview(cardSolidCapsuleTintView)
-
-            // 自适应深浅外观的液态磨砂玻璃底板：颜色及高遮蔽率与 MiniPlayerBarView 完全同源对齐，杜绝透字与交棒色差
-            cardGlassView.frame = cardClipView.bounds
-            cardGlassView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            cardGlassView.contentView.backgroundColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0.068, green: 0.068, blue: 0.072, alpha: 0.96)
-                    : UIColor(white: 0.955, alpha: 0.48)
-            }
-            cardGlassView.alpha = 0
-            cardGlassView.isUserInteractionEnabled = false
-            cardClipView.addSubview(cardGlassView)
-
-            // 锚定在收缩卡片顶部内沿的「音乐播放导航栏」承接层（对标 Apple Music 卡片上沿渐显）
-            morphingMiniHeaderView.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniHeaderView.alpha = 0
-            morphingMiniHeaderView.isUserInteractionEnabled = false
-            cardClipView.addSubview(morphingMiniHeaderView)
-
-            let miniHeightConstraint = morphingMiniHeaderView.heightAnchor.constraint(equalToConstant: 58)
-            morphingMiniHeightConstraint = miniHeightConstraint
-            NSLayoutConstraint.activate([
-                morphingMiniHeaderView.topAnchor.constraint(equalTo: cardClipView.topAnchor),
-                morphingMiniHeaderView.leadingAnchor.constraint(equalTo: cardClipView.leadingAnchor),
-                morphingMiniHeaderView.trailingAnchor.constraint(equalTo: cardClipView.trailingAnchor),
-                miniHeightConstraint
-            ])
-
-            morphingMiniArtworkView.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniArtworkView.contentMode = .scaleAspectFill
-            morphingMiniArtworkView.clipsToBounds = true
-            morphingMiniArtworkView.layer.cornerRadius = FloatingTabBarMetrics.miniArtworkCornerRadius
-            morphingMiniArtworkView.layer.cornerCurve = .continuous
-            morphingMiniArtworkView.backgroundColor = UIColor.secondarySystemFill
-            morphingMiniHeaderView.addSubview(morphingMiniArtworkView)
-
-            morphingMiniPlaceholderIcon.image = UIImage(systemName: "music.note")
-            morphingMiniPlaceholderIcon.tintColor = .secondaryLabel
-            morphingMiniPlaceholderIcon.contentMode = .scaleAspectFit
-            morphingMiniPlaceholderIcon.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniArtworkView.addSubview(morphingMiniPlaceholderIcon)
-
-            let textStack = UIStackView(arrangedSubviews: [morphingMiniTitleLabel, morphingMiniSubtitleLabel])
-            textStack.axis = .vertical
-            textStack.spacing = 1.5
-            textStack.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniHeaderView.addSubview(textStack)
-
-            morphingMiniTitleLabel.font = .systemFont(ofSize: 14.5, weight: .semibold)
-            morphingMiniTitleLabel.textColor = .label
-            morphingMiniTitleLabel.lineBreakMode = .byTruncatingTail
-
-            morphingMiniSubtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
-            morphingMiniSubtitleLabel.textColor = .secondaryLabel
-            morphingMiniSubtitleLabel.lineBreakMode = .byTruncatingTail
-
-            morphingMiniPlayPauseIcon.contentMode = .center
-            morphingMiniPlayPauseIcon.tintColor = .label
-            morphingMiniPlayPauseIcon.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniHeaderView.addSubview(morphingMiniPlayPauseIcon)
-
-            morphingMiniNextIcon.image = UIImage(
-                systemName: "forward.fill",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-            )
-            morphingMiniNextIcon.contentMode = .center
-            morphingMiniNextIcon.tintColor = .label
-            morphingMiniNextIcon.translatesAutoresizingMaskIntoConstraints = false
-            morphingMiniHeaderView.addSubview(morphingMiniNextIcon)
-
-            NSLayoutConstraint.activate([
-                morphingMiniArtworkView.leadingAnchor.constraint(equalTo: morphingMiniHeaderView.leadingAnchor, constant: FloatingTabBarMetrics.miniArtworkLeading),
-                morphingMiniArtworkView.centerYAnchor.constraint(equalTo: morphingMiniHeaderView.centerYAnchor),
-                morphingMiniArtworkView.widthAnchor.constraint(equalToConstant: FloatingTabBarMetrics.miniArtworkSize),
-                morphingMiniArtworkView.heightAnchor.constraint(equalToConstant: FloatingTabBarMetrics.miniArtworkSize),
-
-                morphingMiniPlaceholderIcon.centerXAnchor.constraint(equalTo: morphingMiniArtworkView.centerXAnchor),
-                morphingMiniPlaceholderIcon.centerYAnchor.constraint(equalTo: morphingMiniArtworkView.centerYAnchor),
-                morphingMiniPlaceholderIcon.widthAnchor.constraint(equalToConstant: 15),
-                morphingMiniPlaceholderIcon.heightAnchor.constraint(equalToConstant: 15),
-
-                textStack.leadingAnchor.constraint(equalTo: morphingMiniArtworkView.trailingAnchor, constant: 10),
-                textStack.centerYAnchor.constraint(equalTo: morphingMiniHeaderView.centerYAnchor),
-                textStack.trailingAnchor.constraint(lessThanOrEqualTo: morphingMiniPlayPauseIcon.leadingAnchor, constant: -8),
-
-                morphingMiniPlayPauseIcon.centerYAnchor.constraint(equalTo: morphingMiniHeaderView.centerYAnchor),
-                morphingMiniPlayPauseIcon.widthAnchor.constraint(equalToConstant: 34),
-                morphingMiniPlayPauseIcon.heightAnchor.constraint(equalToConstant: 34),
-                morphingMiniPlayPauseIcon.trailingAnchor.constraint(equalTo: morphingMiniNextIcon.leadingAnchor, constant: -4),
-
-                morphingMiniNextIcon.centerYAnchor.constraint(equalTo: morphingMiniHeaderView.centerYAnchor),
-                morphingMiniNextIcon.widthAnchor.constraint(equalToConstant: 34),
-                morphingMiniNextIcon.heightAnchor.constraint(equalToConstant: 34),
-                morphingMiniNextIcon.trailingAnchor.constraint(equalTo: morphingMiniHeaderView.trailingAnchor, constant: -FloatingTabBarMetrics.miniTrailingPadding)
-            ])
-
-            if let coordinator {
-                coordinator.attachPanGesture(to: cardClipView)
-            }
-
-            // 独立实心专辑封面飞越层：挂载在 host.view 最顶层，突破胶囊下沿物理裁切以还原 Apple Music“先沉底再由下向上回弹归槽”
-            floatingHeroShadowView.backgroundColor = .clear
-            floatingHeroShadowView.isUserInteractionEnabled = false
-            floatingHeroShadowView.isHidden = true
-            floatingHeroShadowView.alpha = 0
-            floatingHeroShadowView.layer.cornerCurve = .continuous
-            floatingHeroShadowView.layer.shadowColor = UIColor.black.cgColor
-            floatingHeroShadowView.layer.shadowOpacity = 0.0
-            floatingHeroShadowView.layer.shadowRadius = 18
-            floatingHeroShadowView.layer.shadowOffset = CGSize(width: 0, height: 10)
-            view.addSubview(floatingHeroShadowView)
-
-            floatingHeroClipView.clipsToBounds = true
-            floatingHeroClipView.isUserInteractionEnabled = false
-            floatingHeroClipView.layer.cornerCurve = .continuous
-            floatingHeroClipView.backgroundColor = UIColor.secondarySystemFill
-            floatingHeroShadowView.addSubview(floatingHeroClipView)
-
-            floatingHeroArtworkView.contentMode = .scaleAspectFill
-            floatingHeroArtworkView.clipsToBounds = true
-            floatingHeroClipView.addSubview(floatingHeroArtworkView)
-
-            floatingHeroPlaceholderIcon.image = UIImage(systemName: "music.note")
-            floatingHeroPlaceholderIcon.tintColor = .secondaryLabel
-            floatingHeroPlaceholderIcon.contentMode = .scaleAspectFit
-            floatingHeroClipView.addSubview(floatingHeroPlaceholderIcon)
-        }
-
-        func setMorphingMiniHeaderHeight(_ height: CGFloat) {
-            let clamped = max(48, height)
-            if abs((morphingMiniHeightConstraint?.constant ?? 0) - clamped) > 0.5 {
-                morphingMiniHeightConstraint?.constant = clamped
-            }
-        }
-
-        override func viewDidLayoutSubviews() {
-            super.viewDidLayoutSubviews()
-            guard view.bounds != lastLaidOutBounds, view.bounds.width > 0, view.bounds.height > 0 else { return }
-            lastLaidOutBounds = view.bounds
-            coordinator?.handleContainerBoundsChanged()
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var parent: NowPlayingModalContainer
-        weak var anchorView: BridgeAnchorView?
-        var hostController: NowPlayingHostController?
-        var hostingController: UIHostingController<AnyView>?
-        let modalBridge = NowPlayingModalBridge()
-        weak var geometryStore: MiniPlayerGeometryStore?
-        var canInteractiveDismiss: Bool = true
-
-        private var currentlyPresented: Bool = false
-        private var isTransitioning: Bool = false
-        var isInteractiveForHitTesting: Bool {
-            currentlyPresented
-        }
-        private var activeProgress: CGFloat = 1.0
-        private var activeDragOffsetX: CGFloat = 0
-        private var transitionEpoch: Int = 0
-        private var lockedHeroSnapshot: NowPlayingHeroArtworkSnapshot? = nil
-        private var cachedCoverHeroRect: CGRect? = nil
-        private var cachedDragBarRect: CGRect? = nil
-        private var didSchedulePrewarm: Bool = false
-        private var activeAnimator: UIViewPropertyAnimator? = nil
-        private weak var trackingScrollView: UIScrollView?
-        private var demoDismissObserver: NSObjectProtocol?
-        private var demoLyricsObserver: NSObjectProtocol?
-
-        init(parent: NowPlayingModalContainer) {
-            self.parent = parent
-            super.init()
-            #if DEBUG
-            demoDismissObserver = NotificationCenter.default.addObserver(
-                forName: .mygoDebugDemoDismissMorph,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.runDebugMorphDemo()
-                }
-            }
-            demoLyricsObserver = NotificationCenter.default.addObserver(
-                forName: .mygoDebugDemoLyricsMorph,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.runDebugLyricsDemo()
-                }
-            }
-            #endif
-        }
-
-        deinit {
-            if let demoDismissObserver {
-                NotificationCenter.default.removeObserver(demoDismissObserver)
-            }
-            if let demoLyricsObserver {
-                NotificationCenter.default.removeObserver(demoLyricsObserver)
-            }
-        }
-
-        func attachPanGesture(to targetView: UIView) {
-            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-            pan.delegate = self
-            pan.maximumNumberOfTouches = 1
-            pan.cancelsTouchesInView = false
-            targetView.addGestureRecognizer(pan)
-        }
-
-        func handleContainerBoundsChanged() {
-            guard let host = hostController,
-                  host.view.bounds.width > 0 else { return }
-            if currentlyPresented && hostingController == nil {
-                ensureHostingMounted()
-            }
-            guard let hostingView = hostingController?.view else { return }
-            if !isTransitioning {
-                hostingView.transform = .identity
-                hostingView.bounds = CGRect(origin: .zero, size: host.view.bounds.size)
-                applyDragGeometry(progress: currentlyPresented ? 0.0 : 1.0, dragOffsetX: 0)
-            }
-        }
-
-        func attachToWindow(_ window: UIWindow?) {
-            guard let rootVC = window?.rootViewController else { return }
-            let host: NowPlayingHostController
-            if let existing = hostController {
-                host = existing
-            } else {
-                let created = NowPlayingHostController()
-                created.coordinator = self
-                created.view.isHidden = !currentlyPresented && !isTransitioning
-                created.view.isUserInteractionEnabled = currentlyPresented
-                hostController = created
-                host = created
-            }
-            if host.parent !== rootVC {
-                host.willMove(toParent: nil)
-                host.view.removeFromSuperview()
-                host.removeFromParent()
-
-                rootVC.addChild(host)
-                host.view.frame = rootVC.view.bounds
-                host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                rootVC.view.addSubview(host.view)
-                host.didMove(toParent: rootVC)
-            } else if host.view.superview === rootVC.view {
-                if host.view.frame != rootVC.view.bounds {
-                    host.view.frame = rootVC.view.bounds
-                }
-                if currentlyPresented || isTransitioning {
-                    rootVC.view.bringSubviewToFront(host.view)
-                }
-            }
-        }
-
-        func detachFromWindow() {
-            if let host = hostController {
-                host.willMove(toParent: nil)
-                host.view.removeFromSuperview()
-                host.removeFromParent()
-            }
-            hostController = nil
-        }
-
-        func syncPresentation(to presented: Bool) {
-            if hostController == nil {
-                attachToWindow(anchorView?.window)
-            }
-            if !presented && hostingController == nil && !didSchedulePrewarm && parent.app.player.currentTrack != nil {
-                didSchedulePrewarm = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, !self.currentlyPresented, self.hostingController == nil else { return }
-                    self.ensureHostingMounted(startHidden: true)
-                }
-            }
-            guard presented != currentlyPresented else { return }
-            currentlyPresented = presented
-            if presented {
-                animateExpandFromMiniBar()
-            } else {
-                animateCollapseToMiniBar(initialVelocity: 0.45)
-            }
-        }
-
-        private func ensureHostingMounted(startHidden: Bool = false) {
-            guard let host = hostController else { return }
-            let boundsSize = host.view.bounds.size
-            guard boundsSize.width > 0, boundsSize.height > 0 else { return }
-
-            if hostingController == nil {
-                let dismissAction: () -> Void = { [weak self] in
-                    self?.dismissFromButtonOrSwipe()
-                }
-                let canDismissCallback: (Bool) -> Void = { [weak self] allowed in
-                    self?.canInteractiveDismiss = allowed
-                }
-                modalBridge.onRequestDismiss = dismissAction
-                modalBridge.isHostHidden = startHidden
-                let root = AnyView(
-                    NowPlayingView()
-                        .environmentObject(parent.app)
-                        .environment(\.mygoImageHeadersProvider, parent.headersProvider)
-                        .environment(\.mygoNowPlayingModalBridge, modalBridge)
-                        .environment(\.mygoDismissNowPlaying, dismissAction)
-                        .environment(\.mygoOnNowPlayingCanDismissChanged, canDismissCallback)
-                )
-                let hc = UIHostingController(rootView: root)
-                hc.overrideUserInterfaceStyle = .dark
-                hc.view.backgroundColor = .clear
-                host.addChild(hc)
-                hc.view.transform = .identity
-                hc.view.bounds = CGRect(origin: .zero, size: boundsSize)
-                hc.view.center = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
-                host.cardClipView.insertSubview(hc.view, aboveSubview: host.cardGlassView)
-                host.cardClipView.bringSubviewToFront(host.morphingMiniHeaderView)
-                host.view.bringSubviewToFront(host.floatingHeroShadowView)
-                hc.didMove(toParent: host)
-                hc.view.setNeedsLayout()
-                hc.view.layoutIfNeeded()
-                hostingController = hc
-                if startHidden {
-                    host.view.isHidden = true
-                    host.view.isUserInteractionEnabled = false
-                }
-            } else if let hc = hostingController {
-                modalBridge.isHostHidden = startHidden
-                hc.view.transform = .identity
-                hc.view.bounds = CGRect(origin: .zero, size: boundsSize)
-                hc.view.layoutIfNeeded()
-                host.cardClipView.bringSubviewToFront(host.morphingMiniHeaderView)
-                host.view.bringSubviewToFront(host.floatingHeroShadowView)
-            }
-        }
-
-        private func hideHostingPreservingInstance() {
-            guard !currentlyPresented, !isTransitioning else { return }
-            // 常驻保留 hostingController 避免下次点击冷启动卡顿，同时彻底冻结后台渲染与动态特效
-            modalBridge.freezeHeroSnapshotUpdates = true
-            modalBridge.isTransitioning = false
-            modalBridge.isHostHidden = true
-            modalBridge.hideInnerHeroArtwork = false
-            lockedHeroSnapshot = nil
-            hostController?.cardShadowView.layer.shadowOpacity = 0
-            hostController?.cardClipView.alpha = 1.0
-            hostController?.morphingMiniHeaderView.transform = .identity
-            hostController?.morphingMiniHeaderView.alpha = 0
-            hostController?.cardGlassView.alpha = 0
-            hostController?.cardSolidCapsuleTintView.alpha = 0
-            hostController?.cardSolidBackdropView.alpha = 0
-            hostController?.floatingHeroShadowView.transform = .identity
-            hostController?.floatingHeroShadowView.alpha = 0
-            hostController?.floatingHeroShadowView.isHidden = true
-            hostController?.view.isHidden = true
-            hostController?.view.isUserInteractionEnabled = false
-            hostController?.setNeedsStatusBarAppearanceUpdate()
-        }
-
-        private func resolvedTargetBarRect(in container: UIView) -> CGRect {
-            let b = container.bounds
-            let recorded = geometryStore?.barFrame ?? .zero
-            if recorded.width > 40 && recorded.height > 24 {
-                return container.window != nil ? container.convert(recorded, from: nil) : recorded
-            }
-            let w = max(240, b.width - 44)
-            return CGRect(x: (b.width - w) / 2, y: b.height - 140, width: w, height: 56)
-        }
-
-        /// 计算 cardClipView 本地坐标系左端迷你封面的精确矩形（与 MiniPlayerBarView 共用同心标准常量，零像素对齐）
-        private func localMiniArtworkSlotRect(barHeight: CGFloat) -> CGRect {
-            let effectiveH = max(48, barHeight)
-            let side = FloatingTabBarMetrics.miniArtworkSize
-            return CGRect(
-                x: FloatingTabBarMetrics.miniArtworkLeading,
-                y: (effectiveH - side) * 0.5,
-                width: side,
-                height: side
-            )
-        }
-
-        /// 计算 host.view 全局坐标系下迷你条左端 38×38 迷你封面的精确矩形
-        private func globalMiniArtworkSlotRect(forBarRect barRect: CGRect) -> CGRect {
-            let localSlot = localMiniArtworkSlotRect(barHeight: barRect.height)
-            return CGRect(
-                x: barRect.minX + localSlot.minX,
-                y: barRect.minY + localSlot.minY,
-                width: localSlot.width,
-                height: localSlot.height
-            )
-        }
-
-        private func isValidCoverHeroRect(_ rect: CGRect, baseSide: CGFloat, in bounds: CGRect) -> Bool {
-            abs(rect.width - baseSide) < 8.0
-                && abs(rect.midX - bounds.midX) < 8.0
-                && rect.minY >= 36
-                && rect.minY <= bounds.height * 0.28
-        }
-
-        private func isValidLyricsHeroRect(_ rect: CGRect, in bounds: CGRect, safeTop: CGFloat) -> Bool {
-            rect.width >= 76
-                && rect.width <= 106
-                && rect.minY >= max(36, safeTop)
-                && rect.minY <= bounds.height * 0.28
-                && rect.minX >= 10
-                && rect.minX <= 80
-        }
-
-        /// 将全局快照转为 host.view 本地坐标并严格校验边界；任何缩放态或越界脏快照一律丢弃并回退精确数学基准坐标
-        private func resolvedExpandedHeroSnapshot(in host: NowPlayingHostController, allowLiveSnapshot: Bool = true) -> NowPlayingHeroArtworkSnapshot {
-            let bounds = host.view.bounds
-            let safeTop = max(host.view.safeAreaInsets.top, host.view.window?.safeAreaInsets.top ?? 0)
-            let h = max(667, bounds.height)
-            let baseSide = max(210, min(bounds.width - 36, round(h * 0.419)))
-            let x = (bounds.width - baseSide) * 0.5
-            let gapTop = round(h * 0.021)
-            let formulaCoverRect = CGRect(x: x, y: safeTop + 16 + gapTop, width: baseSide, height: baseSide)
-            let formulaLyricsRect = CGRect(x: 22, y: safeTop + 63, width: 96, height: 96)
-            let pane = parent.app.activeNowPlayingPane
-
-            if allowLiveSnapshot {
-                let snap = modalBridge.currentHeroSnapshot
-                if snap.isVisibleInCurrentPane, snap.globalRect.width > 12, snap.globalRect.height > 12 {
-                    let localRect = host.view.window != nil
-                        ? host.view.convert(snap.globalRect, from: nil)
-                        : snap.globalRect
-                    if pane == .cover, isValidCoverHeroRect(localRect, baseSide: baseSide, in: bounds) {
-                        cachedCoverHeroRect = localRect
-                        return NowPlayingHeroArtworkSnapshot(
-                            globalRect: localRect,
-                            cornerRadius: snap.cornerRadius,
-                            isVisibleInCurrentPane: true
-                        )
-                    } else if pane == .lyrics, isValidLyricsHeroRect(localRect, in: bounds, safeTop: safeTop) {
-                        return NowPlayingHeroArtworkSnapshot(
-                            globalRect: localRect,
-                            cornerRadius: snap.cornerRadius,
-                            isVisibleInCurrentPane: true
-                        )
-                    }
-                }
-            }
-            if pane == .cover, let cached = cachedCoverHeroRect, isValidCoverHeroRect(cached, baseSide: baseSide, in: bounds) {
-                return NowPlayingHeroArtworkSnapshot(
-                    globalRect: cached,
-                    cornerRadius: 12,
-                    isVisibleInCurrentPane: true
-                )
-            }
-            if pane == .lyrics {
-                return NowPlayingHeroArtworkSnapshot(
-                    globalRect: formulaLyricsRect,
-                    cornerRadius: 16,
-                    isVisibleInCurrentPane: true
-                )
-            }
-            return NowPlayingHeroArtworkSnapshot(
-                globalRect: formulaCoverRect,
-                cornerRadius: 12,
-                isVisibleInCurrentPane: pane == .cover
-            )
-        }
-
-        private func refreshMorphingMiniBarContent(in host: NowPlayingHostController, barHeight: CGFloat, hideMiniArtwork: Bool) {
-            let track = parent.app.player.currentTrack
-            let thumbImg = ArtworkImageLoader.cachedPlatformImage(rawURLString: track?.album.imageUrl, pixelSize: 160)
-                ?? ArtworkImageLoader.cachedPlatformImage(rawURLString: track?.album.imageUrl, pixelSize: 960)
-            let heroImg = ArtworkImageLoader.cachedPlatformImage(rawURLString: track?.album.imageUrl, pixelSize: 960)
-                ?? thumbImg
-
-            host.morphingMiniArtworkView.image = thumbImg
-            host.morphingMiniArtworkView.alpha = hideMiniArtwork ? 0.0 : 1.0
-            host.morphingMiniPlaceholderIcon.isHidden = (thumbImg != nil)
-
-            host.floatingHeroArtworkView.image = heroImg
-            host.floatingHeroPlaceholderIcon.isHidden = (heroImg != nil)
-
-            host.morphingMiniTitleLabel.text = track?.name ?? ""
-            host.morphingMiniSubtitleLabel.text = track?.artistNames ?? ""
-            let symbolName = parent.app.player.isPlaying ? "pause.fill" : "play.fill"
-            host.morphingMiniPlayPauseIcon.image = UIImage(
-                systemName: symbolName,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 18.5, weight: .bold)
-            )
-            host.setMorphingMiniHeaderHeight(barHeight)
-        }
-
-        private func syncSolidBackdropColors(in host: NowPlayingHostController) {
-            UIView.performWithoutAnimation {
-                host.cardSolidBackdropView.applyTint(modalBridge.currentBackdropTint)
-            }
-        }
-
-        /// 锁定静态基准 bounds，全程仅通过 center + CGAffineTransform 等比缩放移动独立封面，彻底消除父子视图 bounds 过冲甩飞
-        private func applyFloatingHeroTransform(
-            baseSide: CGFloat,
-            toRect rect: CGRect,
-            cornerRadius: CGFloat,
-            shadowOpacity: Float,
-            shadowRadius: CGFloat,
-            shadowY: CGFloat,
-            in host: NowPlayingHostController
-        ) {
-            let safeBase = max(24, baseSide)
-            let scaleX = max(0.05, rect.width / safeBase)
-            let scaleY = max(0.05, rect.height / safeBase)
-            let avgScale = (scaleX + scaleY) * 0.5
-            let adjustedRadius = cornerRadius / avgScale
-
-            if abs(host.floatingHeroShadowView.bounds.width - safeBase) > 0.5 ||
-                abs(host.floatingHeroShadowView.bounds.height - safeBase) > 0.5 ||
-                host.floatingHeroShadowView.layer.shadowPath == nil {
-                UIView.performWithoutAnimation {
-                    let fixedBounds = CGRect(x: 0, y: 0, width: safeBase, height: safeBase)
-                    host.floatingHeroShadowView.transform = .identity
-                    host.floatingHeroShadowView.bounds = fixedBounds
-                    host.floatingHeroShadowView.layer.shadowPath = UIBezierPath(
-                        roundedRect: fixedBounds,
-                        cornerRadius: cornerRadius / avgScale
-                    ).cgPath
-                    host.floatingHeroClipView.frame = fixedBounds
-                    host.floatingHeroArtworkView.frame = fixedBounds
-                    let iconSide = max(24, min(48, safeBase * 0.22))
-                    host.floatingHeroPlaceholderIcon.bounds = CGRect(x: 0, y: 0, width: iconSide, height: iconSide)
-                    host.floatingHeroPlaceholderIcon.center = CGPoint(x: safeBase * 0.5, y: safeBase * 0.5)
-                }
-            }
-
-            host.floatingHeroShadowView.center = CGPoint(x: rect.midX, y: rect.midY)
-            host.floatingHeroShadowView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
-            host.floatingHeroShadowView.layer.cornerRadius = adjustedRadius
-            host.floatingHeroShadowView.layer.shadowOpacity = shadowOpacity
-            host.floatingHeroShadowView.layer.shadowRadius = shadowRadius / avgScale
-            host.floatingHeroShadowView.layer.shadowOffset = CGSize(width: 0, height: shadowY / avgScale)
-            host.floatingHeroClipView.layer.cornerRadius = adjustedRadius
-        }
-
-        private func applyCardFrameAndRadius(_ rectSize: CGSize, center: CGPoint, cornerRadius: CGFloat, shadowOpacity: Float, borderAlpha: CGFloat, in host: NowPlayingHostController) {
-            let targetBounds = CGRect(origin: .zero, size: rectSize)
-            if host.cardClipView.bounds.size != rectSize {
-                host.cardClipView.bounds = targetBounds
-                host.cardShadowView.bounds = targetBounds
-            }
-            host.cardClipView.center = center
-            host.cardClipView.layer.cornerRadius = cornerRadius
-            host.cardClipView.layer.borderWidth = borderAlpha > 0.01 ? 0.65 : 0.0
-            if borderAlpha > 0.01 {
-                let isDark = host.traitCollection.userInterfaceStyle == .dark
-                let baseAlpha = isDark ? borderAlpha * 1.4 : borderAlpha * 4.5
-                host.cardClipView.layer.borderColor = UIColor.white.withAlphaComponent(min(0.85, baseAlpha)).cgColor
-            } else {
-                host.cardClipView.layer.borderColor = nil
-            }
-
-            host.cardShadowView.center = center
-            host.cardShadowView.layer.cornerRadius = cornerRadius
-            host.cardShadowView.layer.shadowOpacity = shadowOpacity
-            host.cardShadowView.layer.shadowPath = shadowOpacity > 0.005
-                ? UIBezierPath(roundedRect: targetBounds, cornerRadius: cornerRadius).cgPath
-                : nil
-        }
-
-        private func applyDragGeometry(progress p: CGFloat, dragOffsetX: CGFloat) {
-            guard let host = hostController else { return }
-            let fullBounds = host.view.bounds
-            guard fullBounds.width > 0, fullBounds.height > 0 else { return }
-
-            let clamped = max(-0.04, min(1.06, p))
-            activeProgress = clamped
-            activeDragOffsetX = dragOffsetX
-
-            let norm = max(0, clamped)
-            if norm > 0.001 {
-                if lockedHeroSnapshot == nil {
-                    lockedHeroSnapshot = resolvedExpandedHeroSnapshot(in: host, allowLiveSnapshot: true)
-                    syncSolidBackdropColors(in: host)
-                }
-                modalBridge.freezeHeroSnapshotUpdates = true
-            } else {
-                lockedHeroSnapshot = nil
-                modalBridge.freezeHeroSnapshotUpdates = false
-            }
-
-            let barEnd = cachedDragBarRect ?? resolvedTargetBarRect(in: host.view)
-            let maxDropY = max(420.0, barEnd.minY + 12.0)
-            let curW = fullBounds.width
-            let curH = fullBounds.height
-            let curCenterX = fullBounds.midX + dragOffsetX * 0.14
-            let topY: CGFloat = clamped >= 0 ? norm * maxDropY : clamped * 220.0
-            let curCenterY = topY + curH * 0.5
-            let cornerRadius: CGFloat = norm <= 0.001 ? 0 : min(40.0, max(16.0, norm * 160.0))
-
-            let shadowOpacity = Float(min(0.20, norm * 0.38))
-            let borderAlpha = min(0.14, norm * 0.22)
-            applyCardFrameAndRadius(
-                CGSize(width: curW, height: curH),
-                center: CGPoint(x: curCenterX, y: curCenterY),
-                cornerRadius: cornerRadius,
-                shadowOpacity: shadowOpacity,
-                borderAlpha: borderAlpha,
-                in: host
-            )
-            host.cardClipView.backgroundColor = .clear
-            host.cardClipView.alpha = 1.0
-
-            modalBridge.hideInnerHeroArtwork = false
-            host.floatingHeroShadowView.alpha = 0
-            host.floatingHeroShadowView.isHidden = true
-
-            if let hostingView = hostingController?.view {
-                if hostingView.bounds.size != fullBounds.size {
-                    hostingView.bounds = CGRect(origin: .zero, size: fullBounds.size)
-                }
-                hostingView.transform = .identity
-                hostingView.center = CGPoint(x: curW * 0.5, y: curH * 0.5)
-                hostingView.alpha = 1.0
-            }
-
-            host.cardSolidBackdropView.alpha = 1.0
-            host.cardSolidCapsuleTintView.alpha = 0.0
-            host.cardGlassView.alpha = 0.0
-            host.morphingMiniHeaderView.alpha = 0.0
-            host.backdropView.alpha = max(0, min(0.18, 0.18 * (1.0 - norm)))
-        }
-
-        func dismissFromButtonOrSwipe() {
-            guard currentlyPresented else { return }
-            currentlyPresented = false
-            if parent.isPresented {
-                parent.isPresented = false
-            }
-            animateCollapseToMiniBar(initialVelocity: 0.0)
-        }
-
-        private func stopActiveAnimator() {
-            if let anim = activeAnimator {
-                anim.stopAnimation(true)
-                activeAnimator = nil
-            }
-        }
-
-        private func animateExpandFromMiniBar() {
-            attachToWindow(anchorView?.window)
-            guard let host = hostController else { return }
-            if let superview = host.view.superview {
-                host.view.frame = superview.bounds
-                superview.bringSubviewToFront(host.view)
-            }
-            stopActiveAnimator()
-            transitionEpoch += 1
-            let epoch = transitionEpoch
-
-            // 展开前即刻冻结快照回调，确保从迷你条缩微态挂起 SwiftUI 期间零脏数据写入
-            modalBridge.freezeHeroSnapshotUpdates = true
-            modalBridge.isHostHidden = false
-            modalBridge.isTransitioning = true
-            canInteractiveDismiss = true
-            trackingScrollView = nil
-            lockedHeroSnapshot = nil
-            host.view.isHidden = false
-            host.view.isUserInteractionEnabled = true
-            host.setNeedsStatusBarAppearanceUpdate()
-            host.view.layoutIfNeeded()
-            ensureHostingMounted(startHidden: false)
-
-            let fullBounds = host.view.bounds
-            let barStart = resolvedTargetBarRect(in: host.view)
-            let slotStartGlobal = globalMiniArtworkSlotRect(forBarRect: barStart)
-            let targetHero = resolvedExpandedHeroSnapshot(in: host, allowLiveSnapshot: false)
-            let showHeroOnExpand = (parent.app.activeNowPlayingPane == .cover || parent.app.activeNowPlayingPane == .lyrics)
-                && targetHero.globalRect.width > 12
-            refreshMorphingMiniBarContent(in: host, barHeight: barStart.height, hideMiniArtwork: showHeroOnExpand)
-            modalBridge.hideInnerHeroArtwork = showHeroOnExpand
-
-            isTransitioning = true
-            NotificationCenter.default.post(name: .mygoMiniPlayerSetTransitionAlpha, object: [0.0, 0.0])
-
-            let heroBaseSide = max(24, targetHero.globalRect.width)
-            syncSolidBackdropColors(in: host)
-
-            UIView.performWithoutAnimation {
-                host.backdropView.alpha = 0.0
-                self.applyCardFrameAndRadius(
-                    barStart.size,
-                    center: CGPoint(x: barStart.midX, y: barStart.midY),
-                    cornerRadius: barStart.height * 0.5,
-                    shadowOpacity: 0.22,
-                    borderAlpha: 0.14,
-                    in: host
-                )
-                host.cardClipView.backgroundColor = .clear
-                host.cardClipView.alpha = 1.0
-                host.cardSolidBackdropView.alpha = 1.0
-                host.cardSolidCapsuleTintView.alpha = 1.0
-                host.cardGlassView.alpha = 0.0
-                host.morphingMiniHeaderView.transform = .identity
-                host.morphingMiniHeaderView.alpha = 1.0
-
-                if let hostingView = self.hostingController?.view {
-                    // 保持自然全屏比例并轻度下沉微缩，避免文字按钮贴在 56pt 胶囊顶边硬拉猛冲
-                    hostingView.bounds = CGRect(origin: .zero, size: fullBounds.size)
-                    hostingView.center = CGPoint(x: fullBounds.midX, y: fullBounds.midY)
-                    hostingView.transform = CGAffineTransform(translationX: 0, y: 36).scaledBy(x: 0.95, y: 0.95)
-                    hostingView.alpha = 0.0
-                }
-
-                if showHeroOnExpand {
-                    host.view.bringSubviewToFront(host.floatingHeroShadowView)
-                    host.floatingHeroShadowView.isHidden = false
-                    host.floatingHeroShadowView.alpha = 1.0
-                    self.applyFloatingHeroTransform(
-                        baseSide: heroBaseSide,
-                        toRect: slotStartGlobal,
-                        cornerRadius: FloatingTabBarMetrics.miniArtworkCornerRadius,
-                        shadowOpacity: 0.16,
-                        shadowRadius: 4.0,
-                        shadowY: 1.5,
-                        in: host
-                    )
-                } else {
-                    host.floatingHeroShadowView.alpha = 0
-                    host.floatingHeroShadowView.isHidden = true
-                }
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let host = self.hostController,
-                      self.transitionEpoch == epoch, self.currentlyPresented else { return }
-
-                let expandedHero = self.resolvedExpandedHeroSnapshot(in: host, allowLiveSnapshot: false)
-
-                UIView.animate(
-                    withDuration: 0.08,
-                    delay: 0,
-                    options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
-                ) {
-                    host.morphingMiniHeaderView.alpha = 0.0
-                }
-                UIView.animate(
-                    withDuration: 0.14,
-                    delay: 0.02,
-                    options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
-                ) {
-                    host.cardSolidCapsuleTintView.alpha = 0.0
-                }
-                UIView.animate(
-                    withDuration: 0.16,
-                    delay: 0.04,
-                    options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
-                ) {
-                    self.hostingController?.view.alpha = 1.0
-                }
-
-                // 单一高刚度临界弹簧同步驱动外壳、大页与专辑封面，实现 Apple Music 一体化干脆生长
-                let timing = UISpringTimingParameters(
-                    mass: 1.0,
-                    stiffness: 340,
-                    damping: 34,
-                    initialVelocity: CGVector(dx: 0, dy: 0.5)
-                )
-                let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
-                animator.addAnimations {
-                    self.activeProgress = 0.0
-                    self.activeDragOffsetX = 0
-                    host.backdropView.alpha = 0.18
-                    self.applyCardFrameAndRadius(
-                        fullBounds.size,
-                        center: CGPoint(x: fullBounds.midX, y: fullBounds.midY),
-                        cornerRadius: 0,
-                        shadowOpacity: 0.0,
-                        borderAlpha: 0.0,
-                        in: host
-                    )
-                    if let hostingView = self.hostingController?.view {
-                        hostingView.bounds = CGRect(origin: .zero, size: fullBounds.size)
-                        hostingView.transform = .identity
-                        hostingView.center = CGPoint(x: fullBounds.midX, y: fullBounds.midY)
-                    }
-                    if showHeroOnExpand {
-                        self.applyFloatingHeroTransform(
-                            baseSide: heroBaseSide,
-                            toRect: expandedHero.globalRect,
-                            cornerRadius: expandedHero.cornerRadius,
-                            shadowOpacity: 0.32,
-                            shadowRadius: 22.0,
-                            shadowY: 12.0,
-                            in: host
-                        )
-                    }
-                }
-                animator.addCompletion { [weak self] position in
-                    guard let self, self.transitionEpoch == epoch, position == .end else { return }
-                    self.activeAnimator = nil
-                    self.isTransitioning = false
-                    self.modalBridge.isTransitioning = false
-                    self.modalBridge.freezeHeroSnapshotUpdates = false
-                    self.modalBridge.hideInnerHeroArtwork = false
-                    self.modalBridge.snapshotRefreshTick &+= 1
-                    host.floatingHeroShadowView.alpha = 0
-                    host.floatingHeroShadowView.isHidden = true
-                }
-                self.activeAnimator = animator
-                animator.startAnimation()
-            }
-        }
-
-        private func animateCollapseToMiniBar(initialVelocity: CGFloat) {
-            guard let host = hostController else { return }
-            stopActiveAnimator()
-            transitionEpoch += 1
-            let epoch = transitionEpoch
-
-            modalBridge.freezeHeroSnapshotUpdates = true
-            modalBridge.isTransitioning = true
-            host.setNeedsStatusBarAppearanceUpdate()
-
-            let barEnd = resolvedTargetBarRect(in: host.view)
-            let slotEndGlobal = globalMiniArtworkSlotRect(forBarRect: barEnd)
-            let baseSnapshot = lockedHeroSnapshot ?? resolvedExpandedHeroSnapshot(in: host, allowLiveSnapshot: true)
-            let useHeroFlight = baseSnapshot.isVisibleInCurrentPane && baseSnapshot.globalRect.width > 12
-
-            let currentCardFrame = host.cardClipView.frame
-            let startHeroGlobal = CGRect(
-                x: currentCardFrame.minX + baseSnapshot.globalRect.minX,
-                y: currentCardFrame.minY + baseSnapshot.globalRect.minY,
-                width: baseSnapshot.globalRect.width,
-                height: baseSnapshot.globalRect.height
-            )
-
-            let heroBaseSide = max(24, baseSnapshot.globalRect.width)
-            let clampedVel = min(max(initialVelocity, 0.2), 1.8)
-            refreshMorphingMiniBarContent(in: host, barHeight: barEnd.height, hideMiniArtwork: useHeroFlight)
-            syncSolidBackdropColors(in: host)
-
-            UIView.performWithoutAnimation {
-                host.cardSolidBackdropView.alpha = 1.0
-                host.cardGlassView.alpha = 0.0
-                host.morphingMiniHeaderView.transform = CGAffineTransform(translationX: 8, y: 0).scaledBy(x: 0.96, y: 0.96)
-                host.morphingMiniHeaderView.alpha = 0.0
-                self.modalBridge.hideInnerHeroArtwork = useHeroFlight
-                if useHeroFlight {
-                    host.view.bringSubviewToFront(host.floatingHeroShadowView)
-                    host.floatingHeroShadowView.isHidden = false
-                    host.floatingHeroShadowView.alpha = 1.0
-                    self.applyFloatingHeroTransform(
-                        baseSide: heroBaseSide,
-                        toRect: startHeroGlobal,
-                        cornerRadius: baseSnapshot.cornerRadius,
-                        shadowOpacity: 0.28,
-                        shadowRadius: 18.0,
-                        shadowY: 9.0,
-                        in: host
-                    )
-                } else {
-                    host.floatingHeroShadowView.alpha = 0
-                    host.floatingHeroShadowView.isHidden = true
-                }
-                NotificationCenter.default.post(
-                    name: .mygoMiniPlayerSetTransitionAlpha,
-                    object: [0.0, 0.0, useHeroFlight ? 1.0 : 0.0]
-                )
-            }
-
-            isTransitioning = true
-            host.view.isUserInteractionEnabled = false
-
-            UIView.animate(
-                withDuration: 0.11,
-                delay: 0.0,
-                options: [.curveEaseOut, .beginFromCurrentState]
-            ) {
-                self.hostingController?.view.alpha = 0.0
-            }
-            UIView.animate(
-                withDuration: 0.18,
-                delay: 0.02,
-                options: [.curveEaseInOut, .beginFromCurrentState]
-            ) {
-                host.cardSolidCapsuleTintView.alpha = 1.0
-                host.cardSolidBackdropView.alpha = 0.0
-            }
-            UIView.animate(
-                withDuration: 0.18,
-                delay: 0.05,
-                options: [.curveEaseOut, .beginFromCurrentState]
-            ) {
-                host.morphingMiniHeaderView.alpha = 1.0
-                host.morphingMiniHeaderView.transform = .identity
-            }
-
-            // 单一高刚度弹簧同时驱动替身胶囊与封面严丝合缝同时归槽，抵达终点同帧再无缝交棒给真实底栏，消灭左槽空洞
-            let timing = UISpringTimingParameters(
-                mass: 1.0,
-                stiffness: 360,
-                damping: 35,
-                initialVelocity: CGVector(dx: 0, dy: clampedVel)
-            )
-            let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
-            animator.addAnimations {
-                self.activeProgress = 1.0
-                host.backdropView.alpha = 0.0
-                let isDark = host.traitCollection.userInterfaceStyle == .dark
-                self.applyCardFrameAndRadius(
-                    barEnd.size,
-                    center: CGPoint(x: barEnd.midX, y: barEnd.midY),
-                    cornerRadius: barEnd.height * 0.5,
-                    shadowOpacity: 0.20,
-                    borderAlpha: isDark ? 0.08 : 0.16,
-                    in: host
-                )
-                if useHeroFlight {
-                    self.applyFloatingHeroTransform(
-                        baseSide: heroBaseSide,
-                        toRect: slotEndGlobal,
-                        cornerRadius: FloatingTabBarMetrics.miniArtworkCornerRadius,
-                        shadowOpacity: 0.16,
-                        shadowRadius: 4.0,
-                        shadowY: 1.5,
-                        in: host
-                    )
-                }
-            }
-            animator.addCompletion { [weak self] position in
-                guard let self, self.transitionEpoch == epoch, !self.currentlyPresented, position == .end else { return }
-                self.activeAnimator = nil
-                NotificationCenter.default.post(name: .mygoMiniPlayerSetTransitionAlpha, object: [1.0, 0.0, 0.0])
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                    guard let self, self.transitionEpoch == epoch, !self.currentlyPresented else { return }
-                    self.isTransitioning = false
-                    NotificationCenter.default.post(name: .mygoNowPlayingDidCollapseToMiniBar, object: nil)
-                    self.hideHostingPreservingInstance()
-                }
-            }
-            self.activeAnimator = animator
-            animator.startAnimation()
-        }
-
-        private func animateBounceBackToFullscreen(initialVelocity: CGFloat) {
-            stopActiveAnimator()
-            transitionEpoch += 1
-            let epoch = transitionEpoch
-            isTransitioning = true
-            modalBridge.isTransitioning = true
-            guard let host = hostController else { return }
-
-            let timing = UISpringTimingParameters(
-                mass: 1.0,
-                stiffness: 350,
-                damping: 34,
-                initialVelocity: CGVector(dx: 0, dy: min(max(initialVelocity * 0.4, 0), 0.8))
-            )
-            let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
-            animator.addAnimations {
-                self.applyDragGeometry(progress: 0.0, dragOffsetX: 0)
-            }
-            animator.addCompletion { [weak self] position in
-                guard let self, self.transitionEpoch == epoch, position == .end else { return }
-                self.activeAnimator = nil
-                self.isTransitioning = false
-                self.modalBridge.isTransitioning = false
-                self.lockedHeroSnapshot = nil
-                self.modalBridge.freezeHeroSnapshotUpdates = false
-                self.modalBridge.hideInnerHeroArtwork = false
-                self.modalBridge.snapshotRefreshTick &+= 1
-                host.floatingHeroShadowView.alpha = 0
-                host.floatingHeroShadowView.isHidden = true
-                if self.currentlyPresented {
-                    self.applyDragGeometry(progress: 0.0, dragOffsetX: 0)
-                }
-            }
-            self.activeAnimator = animator
-            animator.startAnimation()
-        }
-
-        // MARK: UIPanGestureRecognizer & UIGestureRecognizerDelegate
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard currentlyPresented, canInteractiveDismiss, let host = hostController,
-                  let pan = gestureRecognizer as? UIPanGestureRecognizer else {
-                return false
-            }
-            let vel = pan.velocity(in: host.view)
-            guard vel.y > 14 && vel.y > abs(vel.x) * 1.1 else {
-                return false
-            }
-
-            let loc = pan.location(in: host.cardClipView)
-            if let hit = host.cardClipView.hitTest(loc, with: nil) {
-                if hit is UISlider || hit.isDescendant(of: UISlider.self) {
-                    return false
-                }
-                if let sv = nearestScrollView(from: hit) {
-                    let topEdgeY = -sv.adjustedContentInset.top
-                    if sv.contentOffset.y > topEdgeY + 2.0 {
-                        return false
-                    }
-                    trackingScrollView = sv
-                } else {
-                    trackingScrollView = nil
-                }
-            } else {
-                trackingScrollView = nil
-            }
-            return true
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            return trackingScrollView != nil && otherGestureRecognizer.view === trackingScrollView
-        }
-
-        private func nearestScrollView(from view: UIView) -> UIScrollView? {
-            var cur: UIView? = view
-            while let v = cur {
-                if let sv = v as? UIScrollView, sv.isScrollEnabled {
-                    if sv.contentSize.height > sv.bounds.height - 4 || sv.alwaysBounceVertical {
-                        return sv
-                    }
-                }
-                if v === hostController?.cardClipView { break }
-                cur = v.superview
-            }
-            return nil
-        }
-
-        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
-            guard let host = hostController, currentlyPresented else { return }
-            let t = pan.translation(in: host.view)
-            let v = pan.velocity(in: host.view)
-            let barEnd = cachedDragBarRect ?? resolvedTargetBarRect(in: host.view)
-            let dragScale = max(420.0, barEnd.minY + 12.0)
-
-            switch pan.state {
-            case .began:
-                stopActiveAnimator()
-                transitionEpoch += 1
-                isTransitioning = true
-                modalBridge.isTransitioning = true
-                cachedDragBarRect = barEnd
-                lockedHeroSnapshot = nil
-                modalBridge.freezeHeroSnapshotUpdates = true
-                modalBridge.hideInnerHeroArtwork = false
-                host.cardClipView.layer.removeAllAnimations()
-                host.cardShadowView.layer.removeAllAnimations()
-                host.backdropView.layer.removeAllAnimations()
-                host.cardSolidBackdropView.layer.removeAllAnimations()
-                host.cardSolidCapsuleTintView.layer.removeAllAnimations()
-                host.cardGlassView.layer.removeAllAnimations()
-                host.morphingMiniHeaderView.layer.removeAllAnimations()
-                syncSolidBackdropColors(in: host)
-                host.floatingHeroShadowView.layer.removeAllAnimations()
-                host.floatingHeroClipView.layer.removeAllAnimations()
-                host.floatingHeroArtworkView.layer.removeAllAnimations()
-                hostingController?.view.layer.removeAllAnimations()
-                host.floatingHeroShadowView.alpha = 0
-                host.floatingHeroShadowView.isHidden = true
-                fallthrough
-
-            case .changed:
-                isTransitioning = true
-                if let sv = trackingScrollView {
-                    let topY = -sv.adjustedContentInset.top
-                    if sv.contentOffset.y < topY {
-                        sv.contentOffset.y = topY
-                    }
-                }
-                let rawProgress = t.y / dragScale
-                let damped: CGFloat
-                if rawProgress >= 0 {
-                    damped = rawProgress <= 1.0 ? rawProgress : (1.0 + min(0.06, (rawProgress - 1.0) * 0.15))
-                } else {
-                    damped = rawProgress * 0.16
-                }
-                applyDragGeometry(progress: damped, dragOffsetX: t.x)
-
-            case .ended, .cancelled, .failed:
-                trackingScrollView = nil
-                cachedDragBarRect = nil
-                let shouldDismiss = (activeProgress > 0.24) || (v.y > 520 && t.y > 24)
-                if shouldDismiss {
-                    MyGoHaptics.impact(.soft)
-                    currentlyPresented = false
-                    if parent.isPresented {
-                        parent.isPresented = false
-                    }
-                    let springVel = min(1.1, max(0.35, v.y / max(160, host.view.bounds.height - barEnd.midY)))
-                    animateCollapseToMiniBar(initialVelocity: springVel)
-                } else {
-                    animateBounceBackToFullscreen(initialVelocity: abs(v.y) / 600.0)
-                }
-
-            default:
-                break
-            }
-        }
-
-        #if DEBUG
-        private func runDebugMorphDemo() async {
-            // 连续 3 轮完整循环压测：第 1 轮含半拉回弹，第 2、3 轮验证 unmountHostingIfHidden 后的二次/三次重复展开与退场零飞出
-            for round in 1...3 {
-                if !parent.isPresented {
-                    parent.isPresented = true
-                    try? await Task.sleep(nanoseconds: 780_000_000)
-                } else {
-                    try? await Task.sleep(nanoseconds: 240_000_000)
-                }
-                guard currentlyPresented, let host = hostController else { return }
-
-                if round == 1 {
-                    // 第 1 轮先测试轻拉 18% 后松手回弹归位
-                    for i in 1...8 {
-                        guard currentlyPresented else { return }
-                        let frac = CGFloat(i) / 8.0
-                        applyDragGeometry(progress: 0.18 * sin(frac * .pi * 0.5), dragOffsetX: 0)
-                        try? await Task.sleep(nanoseconds: 16_000_000)
-                    }
-                    try? await Task.sleep(nanoseconds: 140_000_000)
-                    animateBounceBackToFullscreen(initialVelocity: 0.5)
-                    try? await Task.sleep(nanoseconds: 540_000_000)
-                }
-
-                // 第 1 轮先测试半拉回顶 + 第 2 轮长距离全宽拖到底后松手由下向上回弹 + 第 3 轮高位轻扫快速沉底回弹
-                guard currentlyPresented else { return }
-                let dragTarget: CGFloat = (round == 2) ? 0.82 : 0.30
-                let steps = (round == 2) ? 16 : 10
-                for i in 1...steps {
-                    guard currentlyPresented else { return }
-                    let frac = CGFloat(i) / CGFloat(steps)
-                    applyDragGeometry(progress: dragTarget * frac, dragOffsetX: 0)
-                    try? await Task.sleep(nanoseconds: 16_000_000)
-                }
-                MyGoHaptics.impact(.soft)
-                currentlyPresented = false
-                if parent.isPresented {
-                    parent.isPresented = false
-                }
-                let springVel: CGFloat = host.view.bounds.height > 0 ? 0.65 : 0.5
-                animateCollapseToMiniBar(initialVelocity: springVel)
-
-                // 等待退场动画 (>0.82s) 及 unmountHostingIfHidden() 彻底完成后进入下一轮
-                try? await Task.sleep(nanoseconds: 950_000_000)
-            }
-        }
-
-        private func runDebugLyricsDemo() async {
-            if !parent.isPresented {
-                parent.app.activeNowPlayingPane = .cover
-                parent.isPresented = true
-                try? await Task.sleep(nanoseconds: 750_000_000)
-                modalBridge.onDebugRunLyricsMorph?()
-            }
-        }
-        #endif
-    }
-}
-
-private extension UIView {
-    func isDescendant(of type: UIView.Type) -> Bool {
-        var cur: UIView? = self
-        while let v = cur {
-            if v.isKind(of: type) { return true }
-            cur = v.superview
-        }
-        return false
-    }
-}
-#endif
-
 // MARK: - iOS 应用根视图（对应 ui_main.go 中的 view）
 
 /// 使用独立 ObservableObject 管理根页签切换与激活态，确保 SwiftUI/Combine 跨视图树无条件同步，避免 iOS 26 容器漏刷新。
@@ -4827,7 +3428,6 @@ public struct MainView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var scrollStore = ScrollCoordinatorStore()
     @StateObject private var tabStore = MainTabSelectionStore()
-    @StateObject private var miniGeometryStore = MiniPlayerGeometryStore()
     @State private var isKeyboardVisible: Bool = false
     @State private var bottomSafeAreaInset: CGFloat = 0
 
@@ -4872,34 +3472,866 @@ public struct MainView: View {
         )
     }
 
-    #if os(iOS)
-    /// 原生 UIKit 子控制器容器：为四个页签分别持有独立 UIHostingController，切页通过 view.isHidden 瞬切，
-    /// 彻底规避 iOS 26 ZStack 内多 NavigationStack 透明度/偏移失效引起的层叠穿帮，同时 100% 保留各页滚动位置与导航栈。
-    private struct IOSTabPagesHost: UIViewControllerRepresentable {
+    #if os(iOS) && canImport(LNPopupController)
+    /// 专用于 LNPopupController 呈现的常驻全屏播放控制器，按当前页签精准暴露 1:1 封面变形目标
+    private final class NowPlayingPopupContentHostingController: UIHostingController<AnyView> {
+        let modalBridge: NowPlayingModalBridge
+
+        init(rootView: AnyView, modalBridge: NowPlayingModalBridge) {
+            self.modalBridge = modalBridge
+            super.init(rootView: rootView)
+            overrideUserInterfaceStyle = .dark
+            view.backgroundColor = .black
+            view.isOpaque = true
+            modalBridge.paneFlight.host = view
+        }
+
+        @available(*, unavailable)
+        required init?(coder aDecoder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var preferredStatusBarStyle: UIStatusBarStyle {
+            .lightContent
+        }
+
+        override func viewForPopupTransition(
+            from fromState: UIViewController.PopupPresentationState,
+            to toState: UIViewController.PopupPresentationState
+        ) -> UIView? {
+            modalBridge.paneFlight.cancel()
+            switch modalBridge.activePopupArtworkKind {
+            case .cover:
+                guard let cover = modalBridge.coverPopupImageView,
+                      cover.isDescendant(of: view) else {
+                    return nil
+                }
+                return cover
+            case .lyrics:
+                guard let lyrics = modalBridge.lyricsPopupImageView,
+                      lyrics.isDescendant(of: view) else {
+                    return nil
+                }
+                return lyrics
+            case .none:
+                return nil
+            }
+        }
+    }
+
+    /// 原生 iOS 17 Apple Music 根容器：采用系统 UITabBarController 直接承载 LNPopupController 浮空播放条与 1:1 封面转场
+    @MainActor
+    private final class LNPopupMainTabBarController: UITabBarController, UITabBarControllerDelegate, LNPopupPresentationDelegate, LNPopupBarDataSource, LNPopupBarDelegate {
+        /// 底部原生 Tab 顺序：首页(0) -> 音乐库(2) -> 搜索(1) -> 设置(3)
+        private static let tabOrder: [Int] = [0, 2, 1, 3]
+
+        private var tabHostingControllers: [Int: UIHostingController<AnyView>] = [:]
+        private var tabRootConfigs: [Int: TabRootConfig] = [:]
+        private var nowPlayingContentVC: NowPlayingPopupContentHostingController?
+
+        private var needsCollapsedPanelFrame = false
+        private var nativeClosedPanelFrame: CGRect?
+        private let modalBridge = NowPlayingModalBridge()
+        private let popupArtworkLoader = ArtworkImageLoader()
+        private var artworkLoadTask: Task<Void, Never>?
+        private var cancellables: Set<AnyCancellable> = []
+
+        private weak var subscribedApp: AppModel?
+        private weak var subscribedTabStore: MainTabSelectionStore?
+        private var latestRepresentable: IOSPopupMainHost?
+
+        private var currentPopupItem: LNPopupItem?
+        private var lastRenderedTrackID: String?
+        private var lastRenderedArtworkURL: String?
+        private var lastRenderedIsPlaying: Bool?
+        private var lastAppliedDarkStyle: Bool?
+        private var lastAppliedAccentPreset: AccentColorPreset?
+        private var lastAppliedTabScheme: ColorScheme?
+        private var lastAppliedLanguageMarker: String?
+        private var lastSelectedTabID: Int?
+        private var hasAppearedOnce: Bool = false
+        private var isUpdatingPresentedFromDelegate: Bool = false
+        private var isApplyingPagedTrackChange: Bool = false
+
+        private struct TabRootConfig: Equatable {
+            let isActive: Bool
+            let accentPreset: AccentColorPreset
+            let preferredScheme: ColorScheme?
+        }
+
+        override var childForStatusBarStyle: UIViewController? {
+            popupPresentationState == .open ? nowPlayingContentVC : nil
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            delegate = self
+            configurePopupDefaults()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            hasAppearedOnce = true
+            syncPopupPresentationAndItems()
+        }
+
+        override var bottomDockingViewForPopupBar: UIView? {
+            if #available(iOS 26, *) { return super.bottomDockingViewForPopupBar }
+            if #available(iOS 18, *), traitCollection.userInterfaceIdiom == .pad,
+               traitCollection.horizontalSizeClass == .regular { return super.bottomDockingViewForPopupBar }
+            // 明确停靠在原生底栏，让面板揭开底栏，而不是由弹窗把底栏推出屏幕再拉回。
+            return tabBar
+        }
+
+        private var collapsedPanelFrame: CGRect? {
+            let bar = popupBar
+            guard let parent = popupContentView.superview, bar.window != nil,
+                  bar.superview === parent, bar.bounds.height > 0 else { return nil }
+            let size = bar.effectiveContentSize
+            guard size.width > 0, size.width <= bar.bounds.width,
+                  size.height > 0, size.height <= bar.bounds.height else { return nil }
+            let rect = CGRect(x: bar.bounds.midX - size.width / 2, y: bar.bounds.midY - size.height / 2,
+                              width: size.width, height: size.height)
+            return bar.convert(rect, to: parent)
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            // 收起时库先把面板高度设为零；在同一次布局中把动画终点对齐可见迷你条。
+            guard needsCollapsedPanelFrame, popupContentView.frame.height == 0,
+                  let frame = collapsedPanelFrame else { return }
+            needsCollapsedPanelFrame = false
+            nativeClosedPanelFrame = popupContentView.frame
+            popupContentView.frame = frame
+            // 与面板共用原生动画：先保持播放页不透明，再在贴近迷你条时露出真实毛玻璃。
+            UIView.animateKeyframes(withDuration: 0, delay: 0) {
+                UIView.addKeyframe(withRelativeStartTime: 0.35, relativeDuration: 0.25) {
+                    self.popupContentView.alpha = 0
+                }
+            }
+        }
+
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+                if let rep = latestRepresentable {
+                    applyTabBarAppearanceIfNeeded(representable: rep, force: true)
+                }
+                applyPopupBarAppearanceIfNeeded(force: true)
+                syncPopupBarButtons(force: true)
+            }
+        }
+
+        private func configurePopupDefaults() {
+            popupBar.barStyle = .floating
+            popupInteractionStyle = .customizedSnap(percent: 0.14)
+            popupBar.inheritsAppearanceFromDockingView = false
+            popupBar.progressViewStyle = .none
+            popupBar.usesContentControllersAsDataSource = false
+            popupBar.dataSource = self
+            popupBar.delegate = self
+            popupBar.allowHapticFeedbackGenerationOnItemPaging = true
+            popupBar.imageView.contentMode = .scaleAspectFill
+            popupBar.imageView.cornerRadius = 7.5
+            popupContentView.popupCloseButtonStyle = .none
+            popupContentView.isTranslucent = false
+            popupContentView.backgroundEffect = nil
+            allowPopupHapticFeedbackGeneration = true
+            popupPresentationDelegate = self
+
+            modalBridge.isHostHidden = true
+            modalBridge.onInteractionPolicyChanged = { [weak self] in
+                self?.syncInteractionPolicy()
+            }
+        }
+
+        func bind(representable: IOSPopupMainHost) {
+            latestRepresentable = representable
+
+            if subscribedApp !== representable.app || subscribedTabStore !== representable.tabStore {
+                subscribedApp = representable.app
+                subscribedTabStore = representable.tabStore
+                cancellables.removeAll()
+
+                representable.tabStore.$selectedTab
+                    .removeDuplicates()
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.syncTabSelectionAndContent()
+                    }
+                    .store(in: &cancellables)
+
+                representable.app.player.$currentTrack
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.syncPopupPresentationAndItems()
+                    }
+                    .store(in: &cancellables)
+
+                representable.app.player.$isPlaying
+                    .removeDuplicates()
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.syncPopupBarButtons(force: false)
+                    }
+                    .store(in: &cancellables)
+
+                representable.app.$isNowPlayingPresented
+                    .removeDuplicates()
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.syncTabSelectionAndContent()
+                        self?.syncPopupPresentationAndItems()
+                    }
+                    .store(in: &cancellables)
+
+                representable.app.objectWillChange
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.syncTabBadges()
+                        self?.syncTabLocalizationIfNeeded()
+                    }
+                    .store(in: &cancellables)
+            }
+
+            ensureTabViewControllers(representable: representable)
+            ensureNowPlayingContentController(representable: representable)
+            applyUserInterfaceStyle(representable: representable)
+            applyTabBarAppearanceIfNeeded(representable: representable, force: false)
+            applyPopupBarAppearanceIfNeeded(force: false)
+            syncTabLocalizationIfNeeded()
+            syncTabSelectionAndContent()
+            syncTabBadges()
+            syncPopupPresentationAndItems()
+        }
+
+        private func localizedTabTitle(for tabID: Int) -> String? {
+            switch tabID {
+            case 0: return I18n.t("Home")
+            case 2: return I18n.t("Library")
+            case 1: return I18n.t("Search")
+            case 3: return I18n.t("Settings")
+            default: return nil
+            }
+        }
+
+        private func syncTabLocalizationIfNeeded() {
+            let marker = I18n.t("Home")
+            for tabID in Self.tabOrder {
+                guard let hc = tabHostingControllers[tabID] else { continue }
+                let nextTitle = localizedTabTitle(for: tabID)
+                if hc.tabBarItem.title != nextTitle {
+                    hc.tabBarItem.title = nextTitle
+                }
+            }
+            if lastAppliedLanguageMarker != marker {
+                lastAppliedLanguageMarker = marker
+                syncPopupBarButtons(force: true)
+            }
+        }
+
+        private func applyUserInterfaceStyle(representable: IOSPopupMainHost) {
+            let targetStyle: UIUserInterfaceStyle
+            switch representable.preferredScheme {
+            case .dark:
+                targetStyle = .dark
+            case .light:
+                targetStyle = .light
+            case .none:
+                targetStyle = .unspecified
+            @unknown default:
+                targetStyle = .unspecified
+            }
+            if overrideUserInterfaceStyle != targetStyle {
+                overrideUserInterfaceStyle = targetStyle
+            }
+        }
+
+        private func ensureTabViewControllers(representable: IOSPopupMainHost) {
+            if tabHostingControllers.count == Self.tabOrder.count {
+                return
+            }
+            var orderedVCs: [UIViewController] = []
+            for tabID in Self.tabOrder {
+                let isActive = (tabID == representable.tabStore.selectedTab) && !representable.app.isNowPlayingPresented
+                let hc = UIHostingController(rootView: representable.buildTabRootView(index: tabID, isActive: isActive))
+                hc.view.backgroundColor = .clear
+                hc.tabBarItem = makeTabBarItem(for: tabID)
+                tabHostingControllers[tabID] = hc
+                tabRootConfigs[tabID] = TabRootConfig(
+                    isActive: isActive,
+                    accentPreset: representable.accentPreset,
+                    preferredScheme: representable.preferredScheme
+                )
+                orderedVCs.append(hc)
+            }
+            setViewControllers(orderedVCs, animated: false)
+            if let initialIdx = Self.tabOrder.firstIndex(of: representable.tabStore.selectedTab) {
+                selectedIndex = initialIdx
+                lastSelectedTabID = representable.tabStore.selectedTab
+            }
+        }
+
+        private func makeTabBarItem(for tabID: Int) -> UITabBarItem {
+            switch tabID {
+            case 0:
+                return UITabBarItem(
+                    title: localizedTabTitle(for: 0),
+                    image: UIImage(systemName: "house"),
+                    selectedImage: UIImage(systemName: "house.fill")
+                )
+            case 2:
+                let icon = UIImage(named: "LibraryTabNote")
+                return UITabBarItem(title: localizedTabTitle(for: 2), image: icon, selectedImage: icon)
+            case 1:
+                return UITabBarItem(
+                    title: localizedTabTitle(for: 1),
+                    image: UIImage(systemName: "magnifyingglass"),
+                    selectedImage: UIImage(systemName: "magnifyingglass")
+                )
+            case 3:
+                return UITabBarItem(
+                    title: localizedTabTitle(for: 3),
+                    image: UIImage(systemName: "gearshape"),
+                    selectedImage: UIImage(systemName: "gearshape.fill")
+                )
+            default:
+                return UITabBarItem(title: nil, image: nil, selectedImage: nil)
+            }
+        }
+
+        private func syncTabSelectionAndContent() {
+            guard let rep = latestRepresentable else { return }
+            let selectedTab = rep.tabStore.selectedTab
+            if let targetIdx = Self.tabOrder.firstIndex(of: selectedTab), selectedIndex != targetIdx {
+                selectedIndex = targetIdx
+            }
+            lastSelectedTabID = selectedTab
+
+            let isPopupOpen = rep.app.isNowPlayingPresented || popupPresentationState == .open
+            for tabID in Self.tabOrder {
+                guard let hc = tabHostingControllers[tabID] else { continue }
+                let isActive = (tabID == selectedTab) && !isPopupOpen
+                let targetConfig = TabRootConfig(
+                    isActive: isActive,
+                    accentPreset: rep.accentPreset,
+                    preferredScheme: rep.preferredScheme
+                )
+                if tabRootConfigs[tabID] != targetConfig {
+                    hc.rootView = rep.buildTabRootView(index: tabID, isActive: isActive)
+                    tabRootConfigs[tabID] = targetConfig
+                }
+            }
+        }
+
+        private func syncTabBadges() {
+            guard let rep = latestRepresentable,
+                  let settingsVC = tabHostingControllers[3] else { return }
+            let count = rep.app.availablePluginUpdateCount
+            let nextBadge = count > 0 ? "\(count)" : nil
+            if settingsVC.tabBarItem.badgeValue != nextBadge {
+                settingsVC.tabBarItem.badgeValue = nextBadge
+            }
+        }
+
+        private func applyTabBarAppearanceIfNeeded(representable: IOSPopupMainHost, force: Bool) {
+            if !force,
+               lastAppliedAccentPreset == representable.accentPreset,
+               lastAppliedTabScheme == representable.preferredScheme,
+               tabBar.standardAppearance.backgroundEffect != nil {
+                return
+            }
+            lastAppliedAccentPreset = representable.accentPreset
+            lastAppliedTabScheme = representable.preferredScheme
+
+            let appearance = UITabBarAppearance()
+            appearance.configureWithDefaultBackground()
+            tabBar.standardAppearance = appearance
+            tabBar.scrollEdgeAppearance = appearance
+            tabBar.tintColor = UIColor(MyGoTheme.color(for: representable.accentPreset))
+        }
+
+        private func ensureNowPlayingContentController(representable: IOSPopupMainHost) {
+            if nowPlayingContentVC != nil {
+                return
+            }
+            let contentView = AnyView(
+                NowPlayingView()
+                    .environmentObject(representable.app)
+                    .environment(\.mygoImageHeadersProvider, representable.headersProvider)
+                    .environment(\.mygoNowPlayingModalBridge, modalBridge)
+                    .environment(\.mygoDismissNowPlaying) { [weak self] in
+                        self?.closePopup(animated: true)
+                    }
+                    .environment(\.mygoOnNowPlayingCanDismissChanged) { [weak self] allowed in
+                        self?.modalBridge.canInteractiveDismiss = allowed
+                    }
+                    .preferredColorScheme(.dark)
+            )
+            let vc = NowPlayingPopupContentHostingController(rootView: contentView, modalBridge: modalBridge)
+            nowPlayingContentVC = vc
+        }
+
+        private func resolvedDarkStyle() -> Bool {
+            guard let rep = latestRepresentable else {
+                return traitCollection.userInterfaceStyle == .dark
+            }
+            switch rep.preferredScheme {
+            case .dark: return true
+            case .light: return false
+            case .none:
+                return (traitCollection.userInterfaceStyle == .dark) || (rep.colorScheme == .dark)
+            @unknown default:
+                return true
+            }
+        }
+
+        private func applyPopupBarAppearanceIfNeeded(force: Bool) {
+            let isDark = resolvedDarkStyle()
+            if !force && lastAppliedDarkStyle == isDark {
+                return
+            }
+            lastAppliedDarkStyle = isDark
+
+            let appearance = LNPopupBarAppearance()
+            appearance.configureWithDefaultFloatingBackground()
+            appearance.configureWithDefaultMarqueeScroll()
+            appearance.configureWithDefaultImageShadow()
+            appearance.floatingBackgroundEffect = UIBlurEffect(
+                style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
+            )
+            appearance.floatingBackgroundColor = nil
+
+            var titleAttrs = AttributeContainer()
+            titleAttrs.uiKit.font = UIFont.systemFont(ofSize: 14.5, weight: .semibold)
+            titleAttrs.uiKit.foregroundColor = isDark ? UIColor.white : UIColor.label
+            appearance.titleTextAttributes = titleAttrs
+
+            var subtitleAttrs = AttributeContainer()
+            subtitleAttrs.uiKit.font = UIFont.systemFont(ofSize: 12.5, weight: .regular)
+            subtitleAttrs.uiKit.foregroundColor = isDark
+                ? UIColor(white: 0.78, alpha: 0.88)
+                : UIColor.secondaryLabel
+            appearance.subtitleTextAttributes = subtitleAttrs
+
+            popupBar.standardAppearance = appearance
+            popupBar.tintColor = isDark ? .white : .label
+            syncPopupBarButtons(force: true)
+        }
+
+        private func syncPopupPresentationAndItems() {
+            guard let rep = latestRepresentable,
+                  let contentVC = nowPlayingContentVC else {
+                return
+            }
+
+            guard let track = rep.app.player.currentTrack else {
+                artworkLoadTask?.cancel()
+                lastRenderedTrackID = nil
+                lastRenderedArtworkURL = nil
+                lastRenderedIsPlaying = nil
+                currentPopupItem = nil
+                if popupPresentationState != .barHidden {
+                    dismissPopupBar(animated: hasAppearedOnce)
+                }
+                return
+            }
+
+            syncPopupItem(for: track, headersProvider: rep.headersProvider)
+            syncPopupBarButtons(force: false)
+
+            if popupPresentationState == .barHidden {
+                let wantsOpen = rep.app.isNowPlayingPresented
+                if wantsOpen {
+                    modalBridge.isHostHidden = false
+                }
+                presentPopupBar(with: contentVC, openPopup: wantsOpen, animated: hasAppearedOnce)
+                return
+            }
+
+            guard !isUpdatingPresentedFromDelegate else { return }
+            let wantsOpen = rep.app.isNowPlayingPresented
+            if wantsOpen && popupPresentationState == .barPresented {
+                MyGoKeyboard.dismiss()
+                modalBridge.isHostHidden = false
+                openPopup(animated: true)
+            } else if !wantsOpen && popupPresentationState == .open {
+                closePopup(animated: true)
+            }
+        }
+
+        private func activePopupItem() -> LNPopupItem {
+            if let existing = currentPopupItem {
+                return existing
+            }
+            if let barItem = popupBar.popupItem {
+                currentPopupItem = barItem
+                return barItem
+            }
+            let created = LNPopupItem()
+            currentPopupItem = created
+            popupBar.popupItem = created
+            return created
+        }
+
+        private func buildAdjacentPopupItem(
+            for track: Track,
+            stepTag: Int,
+            isPlaying: Bool,
+            headersProvider: @escaping @MainActor (URL) -> [String: String]
+        ) -> LNPopupItem {
+            let item = LNPopupItem()
+            item.title = track.name
+            item.subtitle = track.artistNames.isEmpty ? nil : track.artistNames
+            let rawURL = track.album.imageUrl
+            item.userInfo = ["trackID": track.id, "step": stepTag, "artworkURL": rawURL ?? ""]
+            if let cached = ArtworkImageLoader.memoryImage(rawURLString: rawURL, pixelSize: 200) {
+                item.image = cached
+            } else {
+                item.image = MyGoPopupArtworkPlaceholder.image
+                if let rawURL, !rawURL.isEmpty {
+                    let loader = ArtworkImageLoader()
+                    Task { @MainActor [weak item] in
+                        await loader.load(
+                            rawURLString: rawURL,
+                            pixelSize: 200,
+                            extractDominantColor: false,
+                            headersProvider: headersProvider
+                        )
+                        if let resolved = ArtworkImageLoader.memoryImage(rawURLString: rawURL, pixelSize: 200) {
+                            item?.image = resolved
+                        }
+                    }
+                }
+            }
+            item.setTrailingBarButtonItems(buildTrailingBarButtonItems(isPlaying: isPlaying), animated: false)
+            return item
+        }
+
+        private func syncPopupItem(
+            for track: Track,
+            headersProvider: @escaping @MainActor (URL) -> [String: String]
+        ) {
+            let item = activePopupItem()
+            if popupBar.popupItem !== item {
+                popupBar.popupItem = item
+            }
+            item.userInfo = ["trackID": track.id, "step": 0]
+
+            if lastRenderedTrackID != track.id {
+                lastRenderedTrackID = track.id
+                item.title = track.name
+                item.subtitle = track.artistNames.isEmpty ? nil : track.artistNames
+            } else {
+                if item.title != track.name {
+                    item.title = track.name
+                }
+                let nextSubtitle: String? = track.artistNames.isEmpty ? nil : track.artistNames
+                if item.subtitle != nextSubtitle {
+                    item.subtitle = nextSubtitle
+                }
+            }
+
+            let rawURL = track.album.imageUrl
+            if lastRenderedArtworkURL != rawURL || item.image == nil {
+                lastRenderedArtworkURL = rawURL
+                artworkLoadTask?.cancel()
+
+                if let cached = ArtworkImageLoader.memoryImage(rawURLString: rawURL, pixelSize: 200) {
+                    item.image = cached
+                } else {
+                    item.image = MyGoPopupArtworkPlaceholder.image
+                }
+
+                if let rawURL, !rawURL.isEmpty {
+                    artworkLoadTask = Task { @MainActor [weak self, weak item] in
+                        guard let self, let item else { return }
+                        await self.popupArtworkLoader.load(
+                            rawURLString: rawURL,
+                            pixelSize: 200,
+                            extractDominantColor: false,
+                            headersProvider: headersProvider
+                        )
+                        guard !Task.isCancelled, self.lastRenderedArtworkURL == rawURL else { return }
+                        if let resolved = ArtworkImageLoader.memoryImage(rawURLString: rawURL, pixelSize: 200) {
+                            item.image = resolved
+                        }
+                    }
+                }
+            }
+        }
+
+        private func makeCompactBarButton(
+            systemName: String,
+            accessibilityLabel: String,
+            tintColor: UIColor,
+            action: Selector
+        ) -> UIBarButtonItem {
+            let config = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+            let button = UIButton(type: .system)
+            button.setImage(UIImage(systemName: systemName, withConfiguration: config), for: .normal)
+            button.tintColor = tintColor
+            button.frame = CGRect(x: 0, y: 0, width: 32, height: 36)
+            button.accessibilityLabel = accessibilityLabel
+            button.addTarget(self, action: action, for: .touchUpInside)
+            return UIBarButtonItem(customView: button)
+        }
+
+        private func buildTrailingBarButtonItems(isPlaying: Bool) -> [UIBarButtonItem] {
+            let iconTint: UIColor = resolvedDarkStyle() ? .white : .label
+            let playPauseItem = makeCompactBarButton(
+                systemName: isPlaying ? "pause.fill" : "play.fill",
+                accessibilityLabel: I18n.t(isPlaying ? "Pause" : "Play"),
+                tintColor: iconTint,
+                action: #selector(handleBarPlayPauseTap)
+            )
+            let spacerItem = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+            spacerItem.width = 4
+            let nextItem = makeCompactBarButton(
+                systemName: "forward.fill",
+                accessibilityLabel: I18n.t("Next"),
+                tintColor: iconTint,
+                action: #selector(handleBarNextTap)
+            )
+            return [playPauseItem, spacerItem, nextItem]
+        }
+
+        private func syncPopupBarButtons(force: Bool) {
+            guard let rep = latestRepresentable else {
+                return
+            }
+            let item = activePopupItem()
+            let isPlaying = rep.app.player.isPlaying
+            if !force, lastRenderedIsPlaying == isPlaying, !(item.trailingBarButtonItems?.isEmpty ?? true) {
+                return
+            }
+            lastRenderedIsPlaying = isPlaying
+            item.setTrailingBarButtonItems(buildTrailingBarButtonItems(isPlaying: isPlaying), animated: false)
+        }
+
+        private func syncInteractionPolicy() {
+            let allowDrag = modalBridge.canInteractiveDismiss && !modalBridge.isUserScrubbing
+            if popupPresentationState == .open {
+                popupContentView.popupInteractionGestureRecognizer.isEnabled = allowDrag
+            } else {
+                popupContentView.popupInteractionGestureRecognizer.isEnabled = true
+            }
+        }
+
+        @objc private func handleBarPlayPauseTap() {
+            MyGoHaptics.impact(.light)
+            latestRepresentable?.app.player.togglePlay()
+        }
+
+        @objc private func handleBarNextTap() {
+            MyGoHaptics.impact(.light)
+            latestRepresentable?.app.player.next()
+        }
+
+        // MARK: - LNPopupBarDataSource
+
+        func initialPopupItem(for popupBar: LNPopupBar) -> LNPopupItem {
+            if let existing = currentPopupItem {
+                return existing
+            }
+            guard let rep = latestRepresentable,
+                  let track = rep.app.player.currentTrack else {
+                let fallback = LNPopupItem()
+                currentPopupItem = fallback
+                return fallback
+            }
+            let item = buildAdjacentPopupItem(
+                for: track,
+                stepTag: 0,
+                isPlaying: rep.app.player.isPlaying,
+                headersProvider: rep.headersProvider
+            )
+            currentPopupItem = item
+            return item
+        }
+
+        func popupBar(_ popupBar: LNPopupBar, popupItemBefore popupItem: LNPopupItem) -> LNPopupItem? {
+            guard let rep = latestRepresentable,
+                  rep.app.player.currentTrack != nil,
+                  let prevTrack = rep.app.player.adjacentTrack(step: -1) else {
+                return nil
+            }
+            return buildAdjacentPopupItem(
+                for: prevTrack,
+                stepTag: -1,
+                isPlaying: rep.app.player.isPlaying,
+                headersProvider: rep.headersProvider
+            )
+        }
+
+        func popupBar(_ popupBar: LNPopupBar, popupItemAfter popupItem: LNPopupItem) -> LNPopupItem? {
+            guard let rep = latestRepresentable,
+                  rep.app.player.currentTrack != nil,
+                  let nextTrack = rep.app.player.adjacentTrack(step: 1) else {
+                return nil
+            }
+            return buildAdjacentPopupItem(
+                for: nextTrack,
+                stepTag: 1,
+                isPlaying: rep.app.player.isPlaying,
+                headersProvider: rep.headersProvider
+            )
+        }
+
+        // MARK: - LNPopupBarDelegate
+
+        func popupBar(_ popupBar: LNPopupBar, didDisplay newPopupItem: LNPopupItem, previous previousPopupItem: LNPopupItem?) {
+            currentPopupItem = newPopupItem
+            guard !isApplyingPagedTrackChange,
+                  let info = newPopupItem.userInfo as? [String: Any],
+                  let step = info["step"] as? Int,
+                  step == 1 || step == -1,
+                  let app = latestRepresentable?.app else {
+                return
+            }
+
+            var cleaned = info
+            cleaned["step"] = 0
+            newPopupItem.userInfo = cleaned
+            if let trackID = info["trackID"] as? String {
+                lastRenderedTrackID = trackID
+            }
+            if let artURL = info["artworkURL"] as? String {
+                lastRenderedArtworkURL = artURL.isEmpty ? nil : artURL
+            }
+            isApplyingPagedTrackChange = true
+            if step == 1 {
+                app.player.next()
+            } else {
+                app.player.skipToPreviousTrack()
+            }
+            isApplyingPagedTrackChange = false
+            syncPopupBarButtons(force: true)
+        }
+
+        // MARK: - UITabBarControllerDelegate
+
+        func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+            let idx = selectedIndex
+            guard idx >= 0 && idx < Self.tabOrder.count else { return }
+            let tabID = Self.tabOrder[idx]
+            if lastSelectedTabID == tabID && tabID == MainTabMapping.searchTabID {
+                NotificationCenter.default.post(name: .mygoFocusSearchField, object: nil)
+                return
+            }
+            lastSelectedTabID = tabID
+            MyGoHaptics.selection()
+            if latestRepresentable?.tabStore.selectedTab != tabID {
+                latestRepresentable?.tabStore.select(tabID)
+            }
+            syncTabSelectionAndContent()
+        }
+
+        // MARK: - LNPopupPresentationDelegate
+
+        func popupPresentationController(
+            _ popupPresentationController: UIViewController,
+            willOpenPopupWithContentController popupContentController: UIViewController,
+            animated: Bool
+        ) {
+            MyGoKeyboard.dismiss()
+            if #unavailable(iOS 26), animated, !UIAccessibility.isReduceMotionEnabled,
+               let frame = collapsedPanelFrame {
+                // 仅指定真实面板的起点；位移和共享封面都由原生弹窗动画驱动。
+                UIView.performWithoutAnimation {
+                    popupContentView.frame = frame
+                    popupContentView.layer.cornerCurve = .continuous
+                    popupContentView.layer.cornerRadius = 14
+                }
+                popupContentView.layer.cornerRadius = 0
+            }
+            modalBridge.isHostHidden = false
+            modalBridge.isTransitioning = true
+        }
+
+        func popupPresentationController(
+            _ popupPresentationController: UIViewController,
+            didOpenPopupWithContentController popupContentController: UIViewController,
+            animated: Bool
+        ) {
+            modalBridge.isHostHidden = false
+            modalBridge.isTransitioning = false
+            syncInteractionPolicy()
+            setNeedsStatusBarAppearanceUpdate()
+
+            if let app = latestRepresentable?.app, !app.isNowPlayingPresented {
+                isUpdatingPresentedFromDelegate = true
+                app.isNowPlayingPresented = true
+                isUpdatingPresentedFromDelegate = false
+            }
+            syncTabSelectionAndContent()
+        }
+
+        func popupPresentationController(
+            _ popupPresentationController: UIViewController,
+            willClosePopupWithContentController popupContentController: UIViewController,
+            animated: Bool
+        ) {
+            if #unavailable(iOS 26), animated, !UIAccessibility.isReduceMotionEnabled {
+                needsCollapsedPanelFrame = true
+                popupContentView.layer.cornerCurve = .continuous
+                popupContentView.layer.cornerRadius = 14
+                view.setNeedsLayout()
+            }
+            modalBridge.paneFlight.cancel()
+            modalBridge.isTransitioning = true
+        }
+
+        func popupPresentationController(
+            _ popupPresentationController: UIViewController,
+            didClosePopupWithContentController popupContentController: UIViewController,
+            animated: Bool
+        ) {
+            if #unavailable(iOS 26) {
+                needsCollapsedPanelFrame = false
+                UIView.performWithoutAnimation {
+                    if let nativeClosedPanelFrame {
+                        popupContentView.frame = nativeClosedPanelFrame
+                        popupContentView.alpha = 1
+                    }
+                    popupContentView.layer.cornerRadius = 0
+                }
+                nativeClosedPanelFrame = nil
+            }
+            modalBridge.isTransitioning = false
+            modalBridge.isHostHidden = true
+            modalBridge.isUserScrubbing = false
+            popupContentView.popupInteractionGestureRecognizer.isEnabled = true
+            setNeedsStatusBarAppearanceUpdate()
+
+            if let app = latestRepresentable?.app, app.isNowPlayingPresented {
+                isUpdatingPresentedFromDelegate = true
+                app.isNowPlayingPresented = false
+                isUpdatingPresentedFromDelegate = false
+            }
+            syncTabSelectionAndContent()
+        }
+    }
+
+    /// 统一桥接原生 LNPopupMainTabBarController 到 SwiftUI MainView
+    private struct IOSPopupMainHost: UIViewControllerRepresentable {
         @ObservedObject var tabStore: MainTabSelectionStore
-        let bottomOverlayInset: CGFloat
-        let isNowPlayingPresented: Bool
         let accentPreset: AccentColorPreset
         let preferredScheme: ColorScheme?
+        let colorScheme: ColorScheme
         let app: AppModel
         let headersProvider: @MainActor (URL) -> [String: String]
         let onReportScroll: @MainActor (VerticalScrollMetrics) -> Void
         let onResetScroll: @MainActor () -> Void
 
-        func makeCoordinator() -> Coordinator {
-            Coordinator()
+        func makeUIViewController(context: Context) -> LNPopupMainTabBarController {
+            let controller = LNPopupMainTabBarController()
+            controller.bind(representable: self)
+            return controller
         }
 
-        func makeUIViewController(context: Context) -> UIViewController {
-            let container = UIViewController()
-            container.view.backgroundColor = .clear
-            context.coordinator.bind(hostViewController: container, representable: self)
-            return container
-        }
-
-        func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
-            context.coordinator.bind(hostViewController: uiViewController, representable: self)
-            context.coordinator.syncPages()
+        func updateUIViewController(_ uiViewController: LNPopupMainTabBarController, context: Context) {
+            uiViewController.bind(representable: self)
         }
 
         fileprivate func buildTabRootView(index: Int, isActive: Bool) -> AnyView {
@@ -4915,90 +4347,13 @@ public struct MainView: View {
                 base
                     .environmentObject(app)
                     .environment(\.mygoImageHeadersProvider, headersProvider)
-                    .environment(\.mygoBottomOverlayInset, bottomOverlayInset)
+                    .environment(\.mygoBottomOverlayInset, 12)
                     .environment(\.mygoReportVerticalScroll, onReportScroll)
                     .environment(\.mygoResetScrollTracker, onResetScroll)
                     .environment(\.mygoIsViewVisible, isActive)
                     .tint(MyGoTheme.color(for: accentPreset))
                     .preferredColorScheme(preferredScheme)
             )
-        }
-
-        private struct TabRootConfig: Equatable {
-            let isActive: Bool
-            let bottomOverlayInset: CGFloat
-            let accentPreset: AccentColorPreset
-            let preferredScheme: ColorScheme?
-        }
-
-        @MainActor
-        final class Coordinator {
-            var controllers: [Int: UIHostingController<AnyView>] = [:]
-            private var rootConfigs: [Int: TabRootConfig] = [:]
-            weak var hostVC: UIViewController?
-            var latestRepresentable: IOSTabPagesHost?
-            private var tabCancellable: AnyCancellable?
-            private weak var subscribedStore: MainTabSelectionStore?
-
-            func bind(hostViewController: UIViewController, representable: IOSTabPagesHost) {
-                hostVC = hostViewController
-                latestRepresentable = representable
-                if subscribedStore !== representable.tabStore {
-                    subscribedStore = representable.tabStore
-                    tabCancellable = representable.tabStore.$selectedTab
-                        .combineLatest(representable.tabStore.$activatedTabs)
-                        .receive(on: RunLoop.main)
-                        .sink { [weak self] _, _ in
-                            self?.syncPages()
-                        }
-                }
-            }
-
-            func syncPages() {
-                guard let container = hostVC, let rep = latestRepresentable else { return }
-                let bounds = container.view.bounds
-                let selectedTab = rep.tabStore.selectedTab
-                let activeIndices = rep.tabStore.activatedTabs.union([selectedTab])
-
-                for index in activeIndices.sorted() {
-                    let isActive = (index == selectedTab)
-                    let targetConfig = TabRootConfig(
-                        isActive: isActive,
-                        bottomOverlayInset: rep.bottomOverlayInset,
-                        accentPreset: rep.accentPreset,
-                        preferredScheme: rep.preferredScheme
-                    )
-
-                    if let existing = controllers[index] {
-                        if rootConfigs[index] != targetConfig {
-                            existing.rootView = rep.buildTabRootView(index: index, isActive: isActive)
-                            rootConfigs[index] = targetConfig
-                        }
-                        if bounds.width > 0 && bounds.height > 0 && existing.view.frame != bounds {
-                            existing.view.frame = bounds
-                        }
-                        existing.view.isHidden = !isActive
-                        existing.view.isUserInteractionEnabled = isActive
-                    } else {
-                        let rootView = rep.buildTabRootView(index: index, isActive: isActive)
-                        let hc = UIHostingController(rootView: rootView)
-                        hc.view.backgroundColor = .clear
-                        container.addChild(hc)
-                        hc.view.frame = bounds
-                        hc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                        hc.view.isHidden = !isActive
-                        hc.view.isUserInteractionEnabled = isActive
-                        container.view.addSubview(hc.view)
-                        hc.didMove(toParent: container)
-                        controllers[index] = hc
-                        rootConfigs[index] = targetConfig
-                    }
-                }
-
-                if let activeVC = controllers[selectedTab] {
-                    container.view.bringSubviewToFront(activeVC.view)
-                }
-            }
         }
     }
     #endif
@@ -5020,96 +4375,90 @@ public struct MainView: View {
         let headersProvider: @MainActor (URL) -> [String: String] = { url in
             app.imageHeaders(for: url)
         }
-        ZStack(alignment: .bottom) {
-            #if os(iOS)
-            IOSTabPagesHost(
-                tabStore: tabStore,
-                bottomOverlayInset: bottomScrollExtraInset,
-                isNowPlayingPresented: app.isNowPlayingPresented,
-                accentPreset: app.settings.accentPreset,
-                preferredScheme: preferredScheme,
-                app: app,
-                headersProvider: headersProvider,
-                onReportScroll: { metrics in
+        Group {
+            #if os(iOS) && canImport(LNPopupController)
+            ZStack(alignment: .bottom) {
+                IOSPopupMainHost(
+                    tabStore: tabStore,
+                    accentPreset: app.settings.accentPreset,
+                    preferredScheme: preferredScheme,
+                    colorScheme: colorScheme,
+                    app: app,
+                    headersProvider: headersProvider,
+                    onReportScroll: { metrics in
+                        scrollCoordinator.handleScroll(metrics)
+                    },
+                    onResetScroll: {
+                        scrollCoordinator.resetAccumulatorAndExpand()
+                    }
+                )
+                .ignoresSafeArea()
+                .onReceive(NotificationCenter.default.publisher(for: .mygoOpenSettings)) { _ in
+                    switchToTab(3)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let toast = app.toastMessage {
+                    let safeBottom = max(bottomSafeAreaInset, MyGoSystemAppearanceConfigurator.currentBottomSafeAreaInset)
+                    let extraMiniSpace: CGFloat = app.player.currentTrack != nil ? 72 : 12
+                    Text(toast)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.black.opacity(0.82), in: Capsule())
+                        .padding(.bottom, max(safeBottom, 20) + 49 + extraMiniSpace)
+                        .allowsHitTesting(false)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            #else
+            ZStack(alignment: .bottom) {
+                ZStack {
+                    tabViewport(index: 0) { HomeView() }
+                    tabViewport(index: 1) { SearchView() }
+                    tabViewport(index: 2) { LibraryView() }
+                    tabViewport(index: 3) { SettingsView() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mygoOpenSettings)) { _ in
+                    switchToTab(3)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.mygoBottomOverlayInset, bottomScrollExtraInset)
+                .environment(\.mygoReportVerticalScroll) { metrics in
                     scrollCoordinator.handleScroll(metrics)
-                },
-                onResetScroll: {
+                }
+                .environment(\.mygoResetScrollTracker) {
                     scrollCoordinator.resetAccumulatorAndExpand()
                 }
-            )
-            .ignoresSafeArea()
-            .onReceive(NotificationCenter.default.publisher(for: .mygoOpenSettings)) { _ in
-                switchToTab(3)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            #else
-            ZStack {
-                tabViewport(index: 0) { HomeView() }
-                tabViewport(index: 1) { SearchView() }
-                tabViewport(index: 2) { LibraryView() }
-                tabViewport(index: 3) { SettingsView() }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .mygoOpenSettings)) { _ in
-                switchToTab(3)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .environment(\.mygoBottomOverlayInset, bottomScrollExtraInset)
-            .environment(\.mygoReportVerticalScroll) { metrics in
-                scrollCoordinator.handleScroll(metrics)
-            }
-            .environment(\.mygoResetScrollTracker) {
-                scrollCoordinator.resetAccumulatorAndExpand()
-            }
-            #endif
 
-            // Apple Music iOS 26 分体悬浮液态玻璃底栏（仅底栏独立订阅滚动折叠状态与页签状态，完全避免重绘四页内容树）
-            AdaptiveFloatingBottomChrome(
-                scrollCoordinator: scrollCoordinator,
-                tabStore: tabStore,
-                onSelectTab: { targetTab in
-                    switchToTab(targetTab)
-                },
-                onExpandFromCircle: {
-                    if tabStore.selectedTab == MainTabMapping.searchTabID {
-                        switchToTab(tabStore.lastPrimaryTab)
-                    } else {
-                        scrollCoordinator.expand()
+                // Apple Music 分体悬浮液态玻璃底栏（macOS 及回退端使用纯 SwiftUI 迷你条）
+                AdaptiveFloatingBottomChrome(
+                    scrollCoordinator: scrollCoordinator,
+                    tabStore: tabStore,
+                    onSelectTab: { targetTab in
+                        switchToTab(targetTab)
+                    },
+                    onExpandFromCircle: {
+                        if tabStore.selectedTab == MainTabMapping.searchTabID {
+                            switchToTab(tabStore.lastPrimaryTab)
+                        } else {
+                            scrollCoordinator.expand()
+                        }
+                    },
+                    onSearchTap: {
+                        handleSearchCircleTap()
                     }
-                },
-                onSearchTap: {
-                    handleSearchCircleTap()
-                }
-            )
-            .padding(.bottom, bottomOverlayPadding)
-            // 不使用 .clipped()，避免把悬浮玻璃阴影上下硬切出横贯全屏的分层线条；键盘弹出时平滑下移淡出避让
-            .offset(y: isKeyboardVisible ? 36 : 0)
-            .opacity(isKeyboardVisible ? 0 : 1)
-            .allowsHitTesting(!isKeyboardVisible && !app.isNowPlayingPresented)
-            .accessibilityHidden(isKeyboardVisible || app.isNowPlayingPresented)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .ignoresSafeArea([.container, .keyboard], edges: .bottom)
-
-            #if os(iOS)
-            // 同树零尺寸窗口锚点（仅在展开时于 rootViewController 顶层呈现全屏播放页，彻底不占主屏点击事件）
-            NowPlayingOverlayHost(
-                app: app,
-                geometryStore: miniGeometryStore,
-                headersProvider: headersProvider
-            )
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+                )
+                .padding(.bottom, bottomOverlayPadding)
+                .offset(y: isKeyboardVisible ? 36 : 0)
+                .opacity(isKeyboardVisible ? 0 : 1)
+                .allowsHitTesting(!isKeyboardVisible && !app.isNowPlayingPresented)
+                .accessibilityHidden(isKeyboardVisible || app.isNowPlayingPresented)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea([.container, .keyboard], edges: .bottom)
+            }
             #endif
-        }
-        .onPreferenceChange(MiniPlayerFramePreferenceKey.self) { newFrame in
-            if newFrame.width > 20 && newFrame.height > 20 {
-                miniGeometryStore.barFrame = newFrame
-            }
-        }
-        .onPreferenceChange(MiniPlayerArtworkFramePreferenceKey.self) { newArtFrame in
-            if newArtFrame.width > 12 && newArtFrame.height > 12 {
-                miniGeometryStore.artworkFrame = newArtFrame
-            }
         }
         .background {
             GeometryReader { proxy in
@@ -5234,13 +4583,13 @@ public struct MainView: View {
                 switchToTab(MainTabMapping.searchTabID)
             }
         }
-        .sheet(isPresented: $app.isSignInSheetPresented) {
-            SignInDialogSheetView()
-                .environmentObject(app)
-                .environment(\.mygoImageHeadersProvider, headersProvider)
-        }
-        .sheet(item: $app.activeWebSignInRequest) { req in
-            WebSignInSheetView(request: req)
+        .sheet(isPresented: Binding(
+            get: { app.isSignInSheetPresented || app.activeWebSignInRequest != nil },
+            set: { presented in
+                if !presented { app.dismissSignInSheet() }
+            }
+        )) {
+            PluginSignInSheetContent()
                 .environmentObject(app)
                 .environment(\.mygoImageHeadersProvider, headersProvider)
         }
@@ -5489,7 +4838,9 @@ public struct MainView: View {
             if demo == "dismiss_morph" {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 220_000_000)
-                    NotificationCenter.default.post(name: .mygoDebugDemoDismissMorph, object: nil)
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                        app.isNowPlayingPresented.toggle()
+                    }
                 }
             } else if demo == "lyrics_morph" {
                 Task { @MainActor in
@@ -5627,9 +4978,8 @@ public final class MyGoApplicationDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // 注册系统远程控制事件与长音频会话类别，保障切回桌面顺滑吸入灵动岛
+        // 音频类别由播放器后台预设，真正播放时再确认，避免启动主线程重复配置。
         application.beginReceivingRemoteControlEvents()
-        PlayerEngine.configurePlaybackAudioSessionCategory()
         if let shortcut = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
             Task { @MainActor in
                 Self.enqueueShortcut(shortcut.type)

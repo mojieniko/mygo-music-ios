@@ -86,12 +86,7 @@ public enum LyricsEngine {
         for raw in lines {
             let nsRaw = raw as NSString
             let matches = lrcTimeRegex.matches(in: raw, range: NSRange(location: 0, length: nsRaw.length))
-            guard let lastMatch = matches.last else { continue }
-
-            let textStart = lastMatch.range.location + lastMatch.range.length
-            let text = nsRaw.substring(from: textStart).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            for match in matches {
+            func timestamp(_ match: NSTextCheckingResult) -> TimeInterval {
                 let minStr = nsRaw.substring(with: match.range(at: 1))
                 let secStr = nsRaw.substring(with: match.range(at: 2))
                 let minutes = Double(minStr) ?? 0
@@ -105,8 +100,21 @@ public enum LyricsEngine {
                     }
                 }
                 let rawAt = minutes * 60.0 + seconds + frac
-                let at = max(0, rawAt + offsetSec)
-                out.append(LyricLine(at: at, text: text))
+                return max(0, rawAt + offsetSec)
+            }
+            var starts: [TimeInterval] = []
+            for (index, match) in matches.enumerated() {
+                starts.append(timestamp(match))
+                let textStart = NSMaxRange(match.range)
+                let next = index + 1 < matches.count ? matches[index + 1] : nil
+                let textRange = NSRange(location: textStart, length: (next?.range.location ?? nsRaw.length) - textStart)
+                let text = nsRaw.substring(with: textRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty || next == nil {
+                    // 连续前置标签复用正文；正文之后的时间标签界定本句结束。
+                    let end = next.map { timestamp($0) } ?? 0
+                    for start in starts { out.append(LyricLine(at: start, end: end, text: text)) }
+                    starts.removeAll(keepingCapacity: true)
+                }
             }
         }
         // 稳定排序
