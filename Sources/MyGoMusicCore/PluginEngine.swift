@@ -1845,7 +1845,7 @@ public final class JSPluginSource: MusicSource, @unchecked Sendable {
                 return trimmed
             }
         }
-        return "0.1.24.9"
+        return "0.1.24.10"
     }()
     private static let defaultCallTimeout: TimeInterval = 30
     private static let signInCallTimeout: TimeInterval = 300

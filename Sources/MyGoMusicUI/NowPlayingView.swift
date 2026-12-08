@@ -196,6 +196,7 @@ public struct NowPlayingView: View {
     @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.mygoNowPlayingModalBridge) private var externalModalBridge
     @Environment(\.mygoDismissNowPlaying) private var externalDismissNowPlaying
     @Environment(\.mygoOnNowPlayingCanDismissChanged) private var onCanDismissChanged
@@ -332,6 +333,11 @@ public struct NowPlayingView: View {
     }
 
     private func syncModalBridgePaneKind(_ pane: NowPlayingPane) {
+        if isPadSplitCanvas {
+            // iPad 横屏分栏左侧常驻主封面槽位，收起时统一从该封面做 1:1 缩放转场
+            activeBridge.activePopupArtworkKind = .cover
+            return
+        }
         switch pane {
         case .cover:
             activeBridge.activePopupArtworkKind = .cover
@@ -340,6 +346,14 @@ public struct NowPlayingView: View {
         default:
             activeBridge.activePopupArtworkKind = .none
         }
+    }
+
+    private var isPadRegular: Bool {
+        horizontalSizeClass == .regular && containerSize.width >= 680
+    }
+
+    private var isPadSplitCanvas: Bool {
+        horizontalSizeClass == .regular && containerSize.width >= 820
     }
 
     private func syncIdleTimerState() {
@@ -427,109 +441,204 @@ public struct NowPlayingView: View {
             if let track {
                 let isCover = app.activeNowPlayingPane == .cover
                 let showLyricsPane = app.activeNowPlayingPane == .lyrics
-                VStack(spacing: isCover ? 0 : 10) {
-                    // 2+3. 独立分层锁定大封面与歌词/非封面面板几何坐标系，消除顶栏切换导致的 41pt 跳变
-                    ZStack(alignment: .top) {
-                        if isCover {
-                            VStack(spacing: isCover ? 0 : 10) {
-                                HStack {
-                                    Spacer()
-                                    Capsule()
-                                        .fill(.white.opacity(0.42))
-                                        .frame(width: 38, height: 5)
-                                    Spacer()
-                                }
-                                .padding(.top, isCover ? 0 : 4)
-                                .padding(.bottom, isCover ? 0 : 6)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    performInteractiveDismiss()
-                                }
 
-                                coverMainView(for: track)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: isCover ? nil : .infinity, alignment: .top)
-                            .allowsHitTesting(app.activeNowPlayingPane == .cover)
-                            .zIndex(app.activeNowPlayingPane == .cover ? 3 : 2)
+                if isPadSplitCanvas && !isCover {
+                    // 路径 A：Apple Music iPadOS 横屏黄金双栏分屏（左 41% 大封面控栏 + 右 59% 大画布歌词/律动/队列）
+                    let leftWidth = min(468, max(384, round(containerSize.width * 0.385)))
+                    let splitSide = min(416, round(containerSize.height * 0.40))
+                    let splitLayout = CoverArtworkLayout(
+                        container: CGSize(width: leftWidth, height: containerSize.height),
+                        maxSideOverride: splitSide
+                    )
+                    let leftControlHeight = min(containerSize.height * 0.86, 820)
+
+                    VStack(spacing: 0) {
+                        HStack {
+                            Spacer()
+                            Capsule()
+                                .fill(.white.opacity(0.42))
+                                .frame(width: 48, height: 5)
+                            Spacer()
+                        }
+                        .padding(.top, 10)
+                        .padding(.bottom, 8)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            performInteractiveDismiss()
                         }
 
-                        if !isCover {
-                            VStack(spacing: isRadio ? 14 : 10) {
-                                topHeaderBar(for: track)
-                                    .padding(.horizontal, 21)
-
-                                ZStack {
-                                    if showLyricsPane {
-                                        // 歌词占满剩余空间，不让外层栈反复试算列表和封面头的理想尺寸。
-                                        Color.clear.overlay(alignment: .top) {
-                                            lyricsMainView(for: track, scrubbingPosition: scrubbingPosition)
+                        HStack(alignment: .center, spacing: 60) {
+                            VStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                coverMainView(
+                                    for: track,
+                                    layoutOverride: splitLayout,
+                                    horizontalInset: 4,
+                                    isPadScale: true
+                                )
+                                NowPlayingBottomControlsView(
+                                    player: app.player,
+                                    track: track,
+                                    smoke: false,
+                                    smokeAccent: smokeAccentColor,
+                                    isCoverMode: true,
+                                    isPadScale: true,
+                                    availableHeight: leftControlHeight,
+                                    volume: $app.settings.volume,
+                                    scrubbingPosition: $scrubbingPosition,
+                                    activeTriBarPane: app.activeNowPlayingPane,
+                                    triBarHorizontalPadding: 22,
+                                    onSelectPane: { targetPane in
+                                        MyGoHaptics.selection()
+                                        if app.activeNowPlayingPane == targetPane {
+                                            switchNowPlayingPane(to: .cover)
+                                        } else {
+                                            switchNowPlayingPane(to: targetPane)
                                         }
-                                    } else if app.activeNowPlayingPane == .stage {
-                                        StageVisualizerHostView(
-                                            player: app.player,
-                                            track: track,
-                                            scrubbingPosition: scrubbingPosition,
-                                            onOpenComments: {
-                                                switchNowPlayingPane(to: .comments)
-                                            }
-                                        )
-                                        .transition(.opacity)
-                                    } else if app.activeNowPlayingPane == .queue {
-                                        queuePaneView
-                                            .padding(.horizontal, 21)
-                                            .clipped()
-                                            .transition(.opacity)
-                                    } else if app.activeNowPlayingPane == .wall {
-                                        CoverWallPaneView()
-                                            .padding(.horizontal, 21)
-                                            .clipped()
-                                            .transition(.opacity)
-                                    } else if app.activeNowPlayingPane == .comments {
-                                        commentsPaneView(for: track)
-                                            .padding(.horizontal, 21)
-                                            .clipped()
-                                            .transition(.opacity)
-                                    } else if app.activeNowPlayingPane == .show {
-                                        podcastEpisodeAboutPane(for: track)
-                                            .padding(.horizontal, 21)
-                                            .clipped()
-                                            .transition(.opacity)
                                     }
+                                )
+                                Spacer(minLength: 0)
+                            }
+                            .frame(width: leftWidth)
+                            .frame(maxHeight: .infinity)
+
+                            VStack(spacing: 20) {
+                                padRightHeaderBar(for: track)
+                                padRightPaneContent(for: track, scrubbingPosition: scrubbingPosition)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        }
+                        .padding(.horizontal, 60)
+                        .padding(.bottom, 24)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    let wideColWidth: CGFloat? = isPadRegular ? (isCover ? min(540, containerSize.width - 96) : min(620, containerSize.width - 48)) : nil
+                    let wideCoverLayout: CoverArtworkLayout? = (isPadRegular && isCover)
+                        ? CoverArtworkLayout(
+                            container: CGSize(width: wideColWidth ?? containerSize.width, height: containerSize.height),
+                            maxSideOverride: min(516, round(containerSize.height * 0.49))
+                        )
+                        : nil
+                    let colHPad: CGFloat = isPadRegular ? (isCover ? 14 : 21) : (isCover ? 32 : 21)
+
+                    VStack(spacing: isCover ? 0 : 10) {
+                        if isPadRegular && isCover {
+                            Spacer(minLength: 8)
+                        }
+                        // 2+3. 独立分层锁定大封面与歌词/非封面面板几何坐标系，消除顶栏切换导致的 41pt 跳变
+                        ZStack(alignment: .top) {
+                            if isCover {
+                                VStack(spacing: isCover ? 0 : 10) {
+                                    HStack {
+                                        Spacer()
+                                        Capsule()
+                                            .fill(.white.opacity(0.42))
+                                            .frame(width: isPadRegular ? 48 : 38, height: 5)
+                                        Spacer()
+                                    }
+                                    .padding(.top, isCover ? 0 : 4)
+                                    .padding(.bottom, isCover ? 0 : 6)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        performInteractiveDismiss()
+                                    }
+
+                                    coverMainView(
+                                        for: track,
+                                        layoutOverride: wideCoverLayout,
+                                        horizontalInset: colHPad,
+                                        isPadScale: isPadRegular
+                                    )
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: isCover ? nil : .infinity, alignment: .top)
+                                .allowsHitTesting(app.activeNowPlayingPane == .cover)
+                                .zIndex(app.activeNowPlayingPane == .cover ? 3 : 2)
+                            }
+
+                            if !isCover {
+                                VStack(spacing: isRadio ? 14 : 10) {
+                                    topHeaderBar(for: track)
+                                        .padding(.horizontal, 21)
+
+                                    ZStack {
+                                        if showLyricsPane {
+                                            // 歌词占满剩余空间，不让外层栈反复试算列表和封面头的理想尺寸。
+                                            Color.clear.overlay(alignment: .top) {
+                                                lyricsMainView(for: track, scrubbingPosition: scrubbingPosition)
+                                            }
+                                        } else if app.activeNowPlayingPane == .stage {
+                                            StageVisualizerHostView(
+                                                player: app.player,
+                                                track: track,
+                                                scrubbingPosition: scrubbingPosition,
+                                                onOpenComments: {
+                                                    switchNowPlayingPane(to: .comments)
+                                                }
+                                            )
+                                            .transition(.opacity)
+                                        } else if app.activeNowPlayingPane == .queue {
+                                            queuePaneView
+                                                .padding(.horizontal, 21)
+                                                .clipped()
+                                                .transition(.opacity)
+                                        } else if app.activeNowPlayingPane == .wall {
+                                            CoverWallPaneView()
+                                                .padding(.horizontal, 21)
+                                                .clipped()
+                                                .transition(.opacity)
+                                        } else if app.activeNowPlayingPane == .comments {
+                                            commentsPaneView(for: track)
+                                                .padding(.horizontal, 21)
+                                                .clipped()
+                                                .transition(.opacity)
+                                        } else if app.activeNowPlayingPane == .show {
+                                            podcastEpisodeAboutPane(for: track)
+                                                .padding(.horizontal, 21)
+                                                .clipped()
+                                                .transition(.opacity)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: isCover ? 0 : .infinity, alignment: .top)
                                 }
                                 .frame(maxWidth: .infinity, maxHeight: isCover ? 0 : .infinity, alignment: .top)
+                                .allowsHitTesting(app.activeNowPlayingPane != .cover)
+                                .zIndex(app.activeNowPlayingPane != .cover ? 3 : 2)
                             }
-                            .frame(maxWidth: .infinity, maxHeight: isCover ? 0 : .infinity, alignment: .top)
-                            .allowsHitTesting(app.activeNowPlayingPane != .cover)
-                            .zIndex(app.activeNowPlayingPane != .cover ? 3 : 2)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: isCover ? nil : .infinity)
+
+                        // 4. 底部播放进度与传输控制区
+                        NowPlayingBottomControlsView(
+                            player: app.player,
+                            track: track,
+                            smoke: false,
+                            smokeAccent: smokeAccentColor,
+                            isCoverMode: isCover,
+                            isPadScale: isPadRegular,
+                            availableHeight: max(667, containerSize.height),
+                            volume: $app.settings.volume,
+                            scrubbingPosition: $scrubbingPosition,
+                            triBarHorizontalPadding: isPadRegular ? 32 : 34,
+                            onSelectPane: { targetPane in
+                                MyGoHaptics.selection()
+                                switchNowPlayingPane(to: targetPane)
+                            }
+                        )
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isCover)
+                        .padding(.horizontal, colHPad)
+
+                        if isCover {
+                            Spacer(minLength: 0)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: isCover ? nil : .infinity)
-
-                    // 4. 底部播放进度与传输控制区
-                    NowPlayingBottomControlsView(
-                        player: app.player,
-                        track: track,
-                        smoke: false,
-                        smokeAccent: smokeAccentColor,
-                        isCoverMode: isCover,
-                        availableHeight: max(667, containerSize.height),
-                        volume: $app.settings.volume,
-                        scrubbingPosition: $scrubbingPosition,
-                        onSelectPane: { targetPane in
-                            MyGoHaptics.selection()
-                            switchNowPlayingPane(to: targetPane)
-                        }
-                    )
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isCover)
-                    .padding(.horizontal, isCover ? 32 : 21)
-
-                    if isCover {
-                        Spacer(minLength: 0)
-                    }
+                    .frame(maxWidth: wideColWidth ?? .infinity)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, isCover ? 14 : (isRadio ? 12 : 8))
+                    .padding(.bottom, isCover ? 0 : max(28, round(max(667, containerSize.height) * 0.042)))
+                    .ignoresSafeArea(.container, edges: isCover ? .bottom : [])
                 }
-                .padding(.top, isCover ? 14 : (isRadio ? 12 : 8))
-                .padding(.bottom, isCover ? 0 : max(28, round(max(667, containerSize.height) * 0.042)))
-                .ignoresSafeArea(.container, edges: isCover ? .bottom : [])
 
             } else {
                 Text(I18n.t("Not Playing"))
@@ -609,6 +718,96 @@ public struct NowPlayingView: View {
             }
         }
         .contentShape(Rectangle())
+    }
+
+    /// iPadOS 横屏双栏右侧面板顶部玻璃分段胶囊（去重 `···`，左对齐内容区左缘）
+    private func padRightHeaderBar(for track: Track) -> some View {
+        HStack(spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(availablePanes(for: track).filter { $0 != .cover }) { pane in
+                        let selected = (app.activeNowPlayingPane == pane)
+                        Button {
+                            MyGoHaptics.selection()
+                            switchNowPlayingPane(to: pane)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(I18n.t(pane.labelKey))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                if pane == .comments && app.currentTrackCommentTotal > 0 {
+                                    Text("\(app.currentTrackCommentTotal)")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.white.opacity(0.18), in: Capsule())
+                                }
+                            }
+                            .foregroundStyle(selected ? .white : .white.opacity(0.62))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(selected ? .white.opacity(0.22) : .clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .background(.white.opacity(0.09), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.75)
+                )
+            }
+
+            if app.activeNowPlayingPane == .stage {
+                stageStyleMenuButton
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func padRightPaneContent(for track: Track, scrubbingPosition: TimeInterval?) -> some View {
+        switch app.activeNowPlayingPane {
+        case .lyrics:
+            LyricsScrollView(
+                player: app.player,
+                activePane: app.activeNowPlayingPane,
+                scrubbingPosition: scrubbingPosition,
+                hotCommentsEnabled: app.settings.hotComments,
+                comments: app.currentTrackComments,
+                isLargeCanvas: true,
+                onSeek: { sec in
+                    app.player.seek(to: sec)
+                }
+            )
+            .clipped()
+        case .stage:
+            StageVisualizerHostView(
+                player: app.player,
+                track: track,
+                scrubbingPosition: scrubbingPosition,
+                onOpenComments: {
+                    switchNowPlayingPane(to: .comments)
+                }
+            )
+            .transition(.opacity)
+        case .queue:
+            queuePaneView
+                .clipped()
+                .transition(.opacity)
+        case .wall:
+            CoverWallPaneView()
+                .clipped()
+                .transition(.opacity)
+        case .comments:
+            commentsPaneView(for: track)
+                .clipped()
+                .transition(.opacity)
+        case .show:
+            podcastEpisodeAboutPane(for: track)
+                .clipped()
+                .transition(.opacity)
+        case .cover:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -809,13 +1008,20 @@ public struct NowPlayingView: View {
 
     // MARK: - Apple Music 经典大封面播放主视图（.cover 模式）
 
-    private func coverMainView(for track: Track) -> some View {
+    private func coverMainView(
+        for track: Track,
+        layoutOverride: CoverArtworkLayout? = nil,
+        horizontalInset: CGFloat = 32,
+        isPadScale: Bool = false
+    ) -> some View {
         let artists = track.resolvedArtistsForNavigation
         let liked = app.isTrackLiked(track)
         let h = max(667, containerSize.height)
-        let gapTopToCover = round(h * 0.021)
-        let gapCoverToTitle = round(h * 0.042)
-        let gapTitleToProgress = round(h * 0.028)
+        let activeLayout = layoutOverride ?? coverArtworkLayout
+        let isCompactVertical = layoutOverride != nil && h <= 860
+        let gapTopToCover = isPadScale ? (isCompactVertical ? round(h * 0.010) : round(h * 0.016)) : (isCompactVertical ? round(h * 0.012) : round(h * 0.021))
+        let gapCoverToTitle = isPadScale ? round(h * 0.032) : (isCompactVertical ? round(h * 0.024) : round(h * 0.042))
+        let gapTitleToProgress = isPadScale ? round(h * 0.022) : (isCompactVertical ? round(h * 0.018) : round(h * 0.028))
 
         return VStack(spacing: 0) {
             Color.clear
@@ -823,8 +1029,9 @@ public struct NowPlayingView: View {
 
             CoverPlayerArtworkHeroView(
                 urlString: track.album.imageUrl,
-                layout: coverArtworkLayout,
+                layout: activeLayout,
                 isPlaying: app.player.isPlaying,
+                isPadStyle: isPadScale,
                 modalBridge: activeBridge,
                 onNext: { app.player.next() },
                 onPrev: { app.player.previous() }
@@ -833,12 +1040,12 @@ public struct NowPlayingView: View {
             Color.clear
                 .frame(height: gapCoverToTitle)
 
-            // 左对齐歌曲与歌手信息（严格按 32pt 左右边距收窄，显著小于上方主封面宽度）+ 右侧 34×34pt 毛玻璃圆形收藏与更多按钮
+            // 左对齐歌曲与歌手信息 + 右侧圆形收藏与更多按钮
             HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: -1) {
+                VStack(alignment: .leading, spacing: isPadScale ? 2 : -1) {
                     MyGoMarqueeText(
                         track.name,
-                        font: .custom("PingFangSC-Semibold", size: 19.5),
+                        font: .custom("PingFangSC-Semibold", size: isPadScale ? 23.0 : 19.5),
                         foregroundStyle: .white
                     )
 
@@ -848,31 +1055,32 @@ public struct NowPlayingView: View {
                         } label: {
                             MyGoMarqueeText(
                                 track.artistNames,
-                                font: .custom("PingFangSC-Medium", size: 18.5),
-                                foregroundStyle: .white.opacity(0.66)
+                                font: .custom("PingFangSC-Medium", size: isPadScale ? 19.5 : 18.5),
+                                foregroundStyle: .white.opacity(0.68)
                             )
                         }
                         .buttonStyle(.plain)
                     } else if !track.artistNames.isEmpty {
                         MyGoMarqueeText(
                             track.artistNames,
-                            font: .custom("PingFangSC-Medium", size: 18.5),
-                            foregroundStyle: .white.opacity(0.66)
+                            font: .custom("PingFangSC-Medium", size: isPadScale ? 19.5 : 18.5),
+                            foregroundStyle: .white.opacity(0.68)
                         )
                     }
                 }
-                .frame(height: 49)
+                .frame(height: isPadScale ? 56 : 49)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                let actionBtnSize: CGFloat = isPadScale ? 36 : 34
                 if app.activeSource.can("like") {
                     Button {
                         MyGoHaptics.impact(liked ? .light : .medium)
                         Task { await app.toggleLike(track) }
                     } label: {
                         Image(systemName: liked ? "heart.fill" : "heart")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: isPadScale ? 16 : 15, weight: .bold))
                             .foregroundStyle(liked ? MyGoTheme.accent : .white.opacity(0.86))
-                            .frame(width: 34, height: 34)
+                            .frame(width: actionBtnSize, height: actionBtnSize)
                             .background(.white.opacity(0.14), in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -881,7 +1089,7 @@ public struct NowPlayingView: View {
 
                 nowPlayingMoreMenuButton(for: track)
             }
-            .padding(.horizontal, 32)
+            .padding(.horizontal, horizontalInset)
 
             Color.clear
                 .frame(height: gapTitleToProgress)
@@ -1568,10 +1776,15 @@ private struct CoverArtworkLayout {
     let slotSide: CGFloat
     let playingSide: CGFloat
 
-    init(container: CGSize) {
-        let height = max(667, container.height)
-        slotSide = max(210, min(container.width - 36, round(height * 0.419)))
-        playingSide = min(slotSide, max(0, container.width) * 0.88)
+    init(container: CGSize, maxSideOverride: CGFloat? = nil) {
+        if let maxSideOverride {
+            slotSide = max(220, maxSideOverride)
+            playingSide = slotSide
+        } else {
+            let height = max(667, container.height)
+            slotSide = max(210, min(container.width - 36, round(height * 0.419)))
+            playingSide = min(slotSide, max(0, container.width) * 0.88)
+        }
     }
 
     func scale(isPlaying: Bool) -> CGFloat { isPlaying ? 1 : 0.73 }
@@ -1584,6 +1797,7 @@ private struct CoverPlayerArtworkHeroView: View {
     let urlString: String?
     let layout: CoverArtworkLayout
     let isPlaying: Bool
+    var isPadStyle: Bool = false
     let modalBridge: NowPlayingModalBridge
     let onNext: () -> Void
     let onPrev: () -> Void
@@ -1591,16 +1805,17 @@ private struct CoverPlayerArtworkHeroView: View {
     @State private var swipeOffsetX: CGFloat = 0
 
     var body: some View {
+        let cornerR: CGFloat = isPadStyle ? 18 : 12
         Group {
             #if os(iOS) && canImport(LNPopupController)
             LNPopupArtworkView(
                 urlString: urlString,
                 pixelSize: 960,
                 side: layout.playingSide,
-                cornerRadius: 12,
-                shadowOpacity: isPlaying ? 0.36 : 0.24,
-                shadowRadius: isPlaying ? 26 : 16,
-                shadowOffsetY: isPlaying ? 14 : 9,
+                cornerRadius: cornerR,
+                shadowOpacity: isPlaying ? 0.38 : 0.24,
+                shadowRadius: isPlaying ? (isPadStyle ? 32 : 26) : 16,
+                shadowOffsetY: isPlaying ? (isPadStyle ? 16 : 14) : 9,
                 slot: .cover,
                 modalBridge: modalBridge,
                 headersProvider: headersProvider
@@ -1611,14 +1826,22 @@ private struct CoverPlayerArtworkHeroView: View {
                 urlString: urlString,
                 pixelSize: 960,
                 size: layout.playingSide,
-                cornerRadius: 12
+                cornerRadius: cornerR
             )
             .shadow(
-                color: .black.opacity(isPlaying ? 0.36 : 0.24),
-                radius: isPlaying ? 26 : 16,
-                y: isPlaying ? 14 : 9
+                color: .black.opacity(isPlaying ? 0.38 : 0.24),
+                radius: isPlaying ? (isPadStyle ? 32 : 26) : 16,
+                y: isPlaying ? (isPadStyle ? 16 : 14) : 9
             )
             #endif
+        }
+        .overlay {
+            if isPadStyle {
+                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                    .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
+                    .frame(width: layout.playingSide, height: layout.playingSide)
+                    .allowsHitTesting(false)
+            }
         }
         .scaleEffect(layout.scale(isPlaying: isPlaying))
         .animation(reduceMotion ? nil : (isPlaying
@@ -1879,9 +2102,12 @@ private struct NowPlayingBottomControlsView: View {
     let smoke: Bool
     var smokeAccent: Color = .white
     var isCoverMode: Bool = false
+    var isPadScale: Bool = false
     var availableHeight: CGFloat = 780
     @Binding var volume: Double
     @Binding var scrubbingPosition: TimeInterval?
+    var activeTriBarPane: NowPlayingPane? = nil
+    var triBarHorizontalPadding: CGFloat = 34
     var onSelectPane: ((NowPlayingPane) -> Void)? = nil
 
     @State private var trailDrainUntil: Date = .distantPast
@@ -1996,7 +2222,7 @@ private struct NowPlayingBottomControlsView: View {
             }
 
             // 播放控制按钮：同一组实体按钮随大封面/歌词模式丝滑形变位移，避免双三角形交叉重影
-            HStack(spacing: isCoverMode ? 62 : 28) {
+            HStack(spacing: isCoverMode ? (isPadScale ? 74 : 62) : 28) {
                 if !isCoverMode {
                     Button {
                         MyGoHaptics.selection()
@@ -2016,9 +2242,9 @@ private struct NowPlayingBottomControlsView: View {
                     player.previous()
                 } label: {
                     Image(systemName: "backward.fill")
-                        .font(.system(size: isCoverMode ? 27.5 : 24, weight: isCoverMode ? .bold : .regular))
+                        .font(.system(size: isCoverMode ? (isPadScale ? 31 : 27.5) : 24, weight: isCoverMode ? .bold : .regular))
                         .foregroundStyle(.white)
-                        .frame(width: isCoverMode ? 44 : 30, height: isCoverMode ? 44 : 30)
+                        .frame(width: isCoverMode ? 48 : 30, height: isCoverMode ? 48 : 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(I18n.t("Previous Track"))
@@ -2030,13 +2256,13 @@ private struct NowPlayingBottomControlsView: View {
                     ZStack {
                         Circle()
                             .fill(.white.opacity(isCoverMode ? 0.0 : 0.16))
-                            .frame(width: isCoverMode ? 48 : 62, height: isCoverMode ? 48 : 62)
+                            .frame(width: isCoverMode ? 52 : 62, height: isCoverMode ? 52 : 62)
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCoverMode ? 42 : 26, weight: isCoverMode ? .semibold : .bold))
+                            .font(.system(size: isCoverMode ? (isPadScale ? 46 : 42) : 26, weight: isCoverMode ? .semibold : .bold))
                             .foregroundStyle(.white)
                             .offset(x: player.isPlaying ? 0 : 2)
                     }
-                    .frame(width: isCoverMode ? 48 : 62, height: isCoverMode ? 48 : 62)
+                    .frame(width: isCoverMode ? 52 : 62, height: isCoverMode ? 52 : 62)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(I18n.t(player.isPlaying ? "Pause" : "Play"))
@@ -2046,9 +2272,9 @@ private struct NowPlayingBottomControlsView: View {
                     player.next()
                 } label: {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: isCoverMode ? 27.5 : 24, weight: isCoverMode ? .bold : .regular))
+                        .font(.system(size: isCoverMode ? (isPadScale ? 31 : 27.5) : 24, weight: isCoverMode ? .bold : .regular))
                         .foregroundStyle(.white)
-                        .frame(width: isCoverMode ? 44 : 30, height: isCoverMode ? 44 : 30)
+                        .frame(width: isCoverMode ? 48 : 30, height: isCoverMode ? 48 : 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(I18n.t("Next Track"))
@@ -2128,6 +2354,8 @@ private struct NowPlayingBottomControlsView: View {
 
             // 大封面模式专属极简底部 Tri-Bar：歌词气泡 · 隔空播放设备图标 · 待播清单（纯洁三图标对齐 Apple Music）
             if isCoverMode {
+                let lyricsActive = (activeTriBarPane == .lyrics || activeTriBarPane == .stage || activeTriBarPane == .show)
+                let queueActive = (activeTriBarPane == .queue)
                 Color.clear
                     .frame(height: gapVolumeToTriBar)
 
@@ -2135,10 +2363,14 @@ private struct NowPlayingBottomControlsView: View {
                     Button {
                         onSelectPane?(track.isEpisode ? .show : .lyrics)
                     } label: {
-                        Image(systemName: "quote.bubble")
-                            .font(.system(size: 19.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.76))
-                            .frame(width: 40, height: 28)
+                        Image(systemName: lyricsActive ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.system(size: isPadScale ? 20.5 : 19.5, weight: .medium))
+                            .foregroundStyle(lyricsActive ? .white : .white.opacity(0.76))
+                            .frame(width: 40, height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(lyricsActive ? .white.opacity(0.22) : .clear)
+                            )
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(I18n.t(track.isEpisode ? "About" : "Lyrics"))
@@ -2146,7 +2378,7 @@ private struct NowPlayingBottomControlsView: View {
                     Spacer()
 
                     AirPlayRoutePickerView(tintColor: .white.opacity(0.76))
-                        .frame(width: 40, height: 28)
+                        .frame(width: 40, height: 32)
 
                     Spacer()
 
@@ -2155,9 +2387,13 @@ private struct NowPlayingBottomControlsView: View {
                     } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "list.bullet")
-                                .font(.system(size: 19.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.76))
-                                .frame(width: 40, height: 28)
+                                .font(.system(size: isPadScale ? 20.5 : 19.5, weight: .medium))
+                                .foregroundStyle(queueActive ? .white : .white.opacity(0.76))
+                                .frame(width: 40, height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(queueActive ? .white.opacity(0.22) : .clear)
+                                )
 
                             if player.repeatMode != .off || player.shuffle {
                                 Image(systemName: player.repeatMode == .one ? "repeat.1" : (player.repeatMode == .all ? "repeat" : "shuffle"))
@@ -2172,7 +2408,7 @@ private struct NowPlayingBottomControlsView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(I18n.t("Up Next"))
                 }
-                .padding(.horizontal, 34)
+                .padding(.horizontal, triBarHorizontalPadding)
             }
         }
         #if os(iOS) && canImport(UIKit) && canImport(MediaPlayer)
@@ -2241,7 +2477,7 @@ private struct NowPlayingBottomControlsView: View {
                 ZStack {
                     HStack(spacing: 8) {
                         Text(MyGoTheme.formatClock(currentPos))
-                            .font(.custom("PingFangSC-Semibold", size: 12.0))
+                            .font(.custom("PingFangSC-Semibold", size: isPadScale ? 13.0 : 12.0))
                             .monospacedDigit()
                             .foregroundStyle(scrubbingPosition != nil ? .white.opacity(0.95) : .white.opacity(0.55))
                             .lineLimit(1)
@@ -2252,7 +2488,7 @@ private struct NowPlayingBottomControlsView: View {
                             ? I18n.t("Buffering…")
                             : "-" + MyGoTheme.formatClock(max(0, totalDuration - currentPos))
                         Text(rightLabel)
-                            .font(.custom("PingFangSC-Semibold", size: 12.0))
+                            .font(.custom("PingFangSC-Semibold", size: isPadScale ? 13.0 : 12.0))
                             .monospacedDigit()
                             .foregroundStyle(scrubbingPosition != nil ? .white.opacity(0.95) : .white.opacity(0.55))
                             .lineLimit(1)
@@ -3231,10 +3467,11 @@ private struct LyricRowView: View, Equatable {
     let staticPosition: TimeInterval
     let livePositionProvider: () -> TimeInterval
     let reduceMotion: Bool
+    var isLargeCanvas: Bool = false
     let onSeek: (TimeInterval) -> Void
 
-    private static let primaryFontSize: CGFloat = 24
-    private static let translationFontSize: CGFloat = 15
+    private var primaryFontSize: CGFloat { isLargeCanvas ? 36 : 24 }
+    private var translationFontSize: CGFloat { isLargeCanvas ? 21 : 15 }
 
     static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
         guard lhs.index == rhs.index &&
@@ -3244,6 +3481,7 @@ private struct LyricRowView: View, Equatable {
                 lhs.isCredit == rhs.isCredit &&
                 lhs.isPlaying == rhs.isPlaying &&
                 lhs.reduceMotion == rhs.reduceMotion &&
+                lhs.isLargeCanvas == rhs.isLargeCanvas &&
                 lhs.line.at == rhs.line.at &&
                 lhs.line.end == rhs.line.end &&
                 lhs.line.text == rhs.line.text &&
@@ -3291,14 +3529,14 @@ private struct LyricRowView: View, Equatable {
                         scrubbingPosition: scrubbingPosition,
                         staticPosition: staticPosition,
                         livePositionProvider: livePositionProvider,
-                        fontSize: Self.primaryFontSize,
+                        fontSize: primaryFontSize,
                         fontWeight: isCredit ? .semibold : .bold,
                         staticTintOpacity: presentation.primaryOpacity,
                         reduceMotion: reduceMotion
                     )
                 } else {
                     Text(line.text)
-                        .font(.system(size: Self.primaryFontSize, weight: isCredit ? .semibold : .bold))
+                        .font(.system(size: primaryFontSize, weight: isCredit ? .semibold : .bold))
                         .foregroundStyle(.white.opacity(presentation.primaryOpacity))
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3307,15 +3545,15 @@ private struct LyricRowView: View, Equatable {
 
                 if !line.translation.isEmpty {
                     Text(line.translation)
-                        .font(.system(size: Self.translationFontSize, weight: .medium))
+                        .font(.system(size: translationFontSize, weight: .medium))
                         .foregroundStyle(.white.opacity(presentation.translationOpacity))
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, isLargeCanvas ? 12 : 10)
+            .padding(.vertical, isLargeCanvas ? 8 : 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
@@ -3338,6 +3576,7 @@ private struct LyricsScrollView: View {
     let scrubbingPosition: TimeInterval?
     let hotCommentsEnabled: Bool
     let comments: [Comment]
+    var isLargeCanvas: Bool = false
     let onSeek: (TimeInterval) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -3362,6 +3601,7 @@ private struct LyricsScrollView: View {
         scrubbingPosition: TimeInterval? = nil,
         hotCommentsEnabled: Bool,
         comments: [Comment],
+        isLargeCanvas: Bool = false,
         onSeek: @escaping (TimeInterval) -> Void
     ) {
         self.player = player
@@ -3369,6 +3609,7 @@ private struct LyricsScrollView: View {
         self.scrubbingPosition = scrubbingPosition
         self.hotCommentsEnabled = hotCommentsEnabled
         self.comments = comments
+        self.isLargeCanvas = isLargeCanvas
         self.onSeek = onSeek
     }
 
@@ -3408,13 +3649,14 @@ private struct LyricsScrollView: View {
 
     private func scrollToFocus(index targetIndex: Int, proxy: ScrollViewProxy, animated: Bool = true) {
         guard isHostVisible, activePane == .lyrics, !player.lyrics.isEmpty else { return }
+        let targetAnchor = isLargeCanvas ? UnitPoint(x: 0.5, y: 0.28) : lyricAnchor
         let applyScroll = {
             if targetIndex >= 0 && targetIndex < player.lyrics.count {
-                proxy.scrollTo(targetIndex, anchor: lyricAnchor)
+                proxy.scrollTo(targetIndex, anchor: targetAnchor)
             } else if (player.lyrics.first?.at ?? 0) >= 2.2 {
-                proxy.scrollTo("interlude-intro", anchor: lyricAnchor)
+                proxy.scrollTo("interlude-intro", anchor: targetAnchor)
             } else {
-                proxy.scrollTo(0, anchor: lyricAnchor)
+                proxy.scrollTo(0, anchor: targetAnchor)
             }
         }
         if animated {
@@ -3473,14 +3715,14 @@ private struct LyricsScrollView: View {
                     .foregroundStyle(.white.opacity(0.45))
             } else {
                 GeometryReader { geo in
-                    let topPad: CGFloat = 16
+                    let topPad: CGFloat = isLargeCanvas ? 36 : 16
                     let bottomPad = max(geo.size.height * 0.58, 160)
 
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView(showsIndicators: false) {
                                 // 行号在同一歌词版本内稳定；每个惰性子项只对应一个滚动目标。
-                                LazyVStack(alignment: .leading, spacing: 14) {
+                                LazyVStack(alignment: .leading, spacing: isLargeCanvas ? 26 : 14) {
                                     // 歌曲前奏三圆点呼吸引导槽（仅当首句存在 >=2.2s 前奏时挂载）
                                     if let firstAt = lines.first?.at, firstAt >= 2.2 {
                                         let showIntro = (interlude?.insertAfterLineIndex == -1)
@@ -3506,7 +3748,7 @@ private struct LyricsScrollView: View {
                                             isCredit: isCredit,
                                             reduceMotion: reduceMotion
                                         )
-                                        VStack(alignment: .leading, spacing: 14) {
+                                        VStack(alignment: .leading, spacing: isLargeCanvas ? 20 : 14) {
                                             LyricRowView(
                                                 index: idx,
                                                 line: line,
@@ -3519,6 +3761,7 @@ private struct LyricsScrollView: View {
                                                 staticPosition: position,
                                                 livePositionProvider: { livePositionSample() },
                                                 reduceMotion: reduceMotion,
+                                                isLargeCanvas: isLargeCanvas,
                                                 onSeek: { targetTime in
                                                     autoSnapTask?.cancel()
                                                     isUserScrolling = false
@@ -3662,8 +3905,8 @@ private struct LyricsScrollView: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.04),
-                            .init(color: .black, location: 0.87),
+                            .init(color: .black, location: isLargeCanvas ? 0.11 : 0.04),
+                            .init(color: .black, location: isLargeCanvas ? 0.84 : 0.87),
                             .init(color: .clear, location: 1)
                         ],
                         startPoint: .top,
@@ -4173,22 +4416,49 @@ struct NowPlayingBackdropView: View {
 
             if let image = artworkLoader.image {
                 GeometryReader { geo in
-                    image
-                        .resizable()
-                        .scaledToFill()
+                    let isWide = geo.size.width >= 680
+                    if isWide {
+                        ZStack {
+                            image
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .scaleEffect(1.38)
+                                .offset(x: -geo.size.width * 0.14, y: -geo.size.height * 0.10)
+                                .blur(radius: 108)
+                                .saturation(1.32)
+                                .opacity(0.38)
+
+                            image
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .scaleEffect(1.28)
+                                .rotationEffect(.degrees(180))
+                                .offset(x: geo.size.width * 0.16, y: geo.size.height * 0.14)
+                                .blur(radius: 120)
+                                .saturation(1.25)
+                                .opacity(0.28)
+                        }
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .blur(radius: 96)
-                        .saturation(1.08)
-                        .opacity(0.28)
+                    } else {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .blur(radius: 96)
+                            .saturation(1.08)
+                            .opacity(0.28)
+                    }
                 }
                 .clipped()
             }
 
             LinearGradient(
                 stops: [
-                    .init(color: .black.opacity(0.06), location: 0.0),
-                    .init(color: .clear, location: 0.42),
-                    .init(color: .black.opacity(0.26), location: 1.0)
+                    .init(color: .black.opacity(0.08), location: 0.0),
+                    .init(color: .black.opacity(0.03), location: 0.42),
+                    .init(color: .black.opacity(0.28), location: 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom

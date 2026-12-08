@@ -948,6 +948,12 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
         var sections: [MusicSection] = []
         if !recentTracks.isEmpty {
             sections.append(MusicSection(title: I18n.t("Recently Played"), tracks: recentTracks))
+        } else if !tracks.isEmpty {
+            sections.append(MusicSection(
+                title: I18n.t("Songs"),
+                tracks: Array(tracks.prefix(Self.homeRows)),
+                morePage: "songs"
+            ))
         }
         if !albums.isEmpty {
             sections.append(MusicSection(
@@ -956,15 +962,15 @@ public final class LocalMusicSource: MusicSource, @unchecked Sendable {
                 morePage: "albums"
             ))
         }
-        if !pls.isEmpty {
-            sections.append(MusicSection(title: I18n.t("Playlists"), playlists: pls))
-        }
-        if recentTracks.isEmpty && !tracks.isEmpty {
+        if !recentTracks.isEmpty && tracks.count > 1 {
             sections.append(MusicSection(
                 title: I18n.t("Songs"),
                 tracks: Array(tracks.prefix(Self.homeRows)),
                 morePage: "songs"
             ))
+        }
+        if !pls.isEmpty {
+            sections.append(MusicSection(title: I18n.t("Playlists"), playlists: pls))
         }
         return Browse(sections: sections)
     }

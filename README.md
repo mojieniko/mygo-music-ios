@@ -23,32 +23,58 @@
 
 ## 界面预览
 
+### iPhone（iOS 16 – 18）
+
 <p align="center">
-  <img src="./home.jpg" width="320" alt="首页">
-  <img src="./library.jpg" width="320" alt="本地音乐库">
-  <img src="./player.jpg" width="320" alt="播放界面">
-  <img src="./lyrics.jpg" width="320" alt="歌词界面">
+  <img src="./docs/screenshots/ios18-home.jpg" width="205" alt="iPhone iOS 16–18 首页">
+  <img src="./docs/screenshots/ios18-player.jpg" width="205" alt="iPhone iOS 16–18 大封面播放页">
+  <img src="./docs/screenshots/ios18-lyrics.jpg" width="205" alt="iPhone iOS 16–18 双语同步歌词页">
+  <img src="./docs/screenshots/ios18-stage.jpg" width="205" alt="iPhone iOS 16–18 流光律动舞台">
 </p>
-<p align="center"><sub>iPhone 界面预览 · 展示首页、本地音乐库、大封面播放页与歌词视图</sub></p>
+<p align="center"><sub>iPhone（iOS 16 – 18）· 原生经典底栏、首页推荐与专辑墙、大封面播放页、双语同步歌词与流光律动舞台</sub></p>
+
+### iPhone（iOS 26+ · Liquid Glass）
+
+<p align="center">
+  <img src="./docs/screenshots/ios26-home.jpg" width="205" alt="iPhone iOS 26+ Liquid Glass 首页">
+  <img src="./docs/screenshots/ios26-player.jpg" width="205" alt="iPhone iOS 26+ 大封面播放页">
+  <img src="./docs/screenshots/ios26-lyrics.jpg" width="205" alt="iPhone iOS 26+ 双语同步歌词页">
+  <img src="./docs/screenshots/ios26-stage.jpg" width="205" alt="iPhone iOS 26+ 流光律动舞台">
+</p>
+<p align="center"><sub>iPhone（iOS 26+）· 原生适配 Liquid Glass 液态玻璃悬浮底栏、浮空迷你播放条、大封面播放页、双语歌词与流光律动舞台</sub></p>
+
+### iPadOS（iPadOS 26+ · 宽屏分屏 & Liquid Glass）
+
+<p align="center">
+  <img src="./docs/screenshots/ipados-home.jpg" width="410" alt="iPadOS 横屏双联首页">
+  <img src="./docs/screenshots/ipados-player.jpg" width="410" alt="iPadOS 横屏居中大封面播放页">
+</p>
+<p align="center">
+  <img src="./docs/screenshots/ipados-lyrics.jpg" width="410" alt="iPadOS 横屏双栏同步歌词页">
+  <img src="./docs/screenshots/ipados-stage.jpg" width="410" alt="iPadOS 横屏双栏流光律动舞台">
+</p>
+<p align="center"><sub>iPadOS（iPadOS 26+）· 原生 Liquid Glass 悬浮侧边栏、宽幅黑胶 Hero、满铺四列专辑墙与多列歌曲、三控键浮空迷你条、516pt 沉浸大封面与 41%:59% 双栏分屏歌词 / 60pt 流光舞台</sub></p>
 
 ## 核心特性
 
-### 播放与视觉体验
-- **Apple Music 风格播放页**：全屏大封面界面、专辑主色柔和渐变背景、封面与歌词丝滑过渡动画，以及基于高刚度弹簧的底栏展开 / 跟手下拉收起交互。
-- **高效交互细节**：迷你播放栏支持左右滑动切歌与长标题跑马灯滚动；歌手、专辑与歌单详情页支持全站下拉刷新、歌曲列表左右滑动快捷操作及多选批量管理。
-- **歌词相伴**：精准逐行 / 逐字歌词同步与翻译对齐，支持拖动进度即时校准、歌词页快速定位播放及锁屏实时歌词显示。
+### 双代系统原生界面与 Apple Music 级动效
+- **全系统形态适配**：基于原生 `UITabBarController` 与 `LNPopupController` 构建，同时深度适配 **iOS 16 – 18 经典原生底栏**、**iOS 26+ Liquid Glass 液态玻璃悬浮底栏与浮空迷你播放条**，以及 **iPadOS 18/26 原生侧边栏（`.tabSidebar`）、全线对齐宽屏首页与详情页、三控键迷你播放条及 41%:59% 左右双栏分屏布局**。
+- **1:1 共享封面转场**：全屏大封面界面、专辑主色柔和渐变背景、纯 UIKit 驱动的高刚度弹簧共享封面展开与跟手下拉收起转场，以及封面与歌词面板间的丝滑切换。
+- **高效交互细节**：迷你播放条支持左右横滑直接切换上 / 下一首（不影响播放控制按钮与耳机 3 秒回顶习惯）与长标题跑马灯滚动；列表封面纯内存瞬显结合磁盘异步补图，消除滚动掉帧；支持全站下拉刷新、列表左右滑动快捷操作与多选批量管理。
+- **双语同步歌词与律动舞台**：高刷 `LazyVStack` 逐行 / 逐字双语同步歌词，内置多风格 **60fps 律动歌词舞台（流光等）**，支持拖动进度即时校准、歌词页快速定位播放及锁屏实时歌词，离线下载同步保存 `.translation.lrc` 独立译文。
 
-### 高规格音频与播放控制
+### 高规格音频与稳健流式缓冲
+- **本地代理流式缓冲**：内置 `AudioStreamProxy` 边下边播引擎，完整支持 HTTP 206 分段续传、文件末尾 416 边界处理与写入完整性校验，杜绝缓存污染与断流。
 - **音频质量与透明路径**：动态展示当前曲目音频格式徽标（FLAC / MP3 / WAV / AAC / M4A 等）与实时音频信号路径，支持 Wi-Fi 与蜂窝网络独立音质策略。
-- **完整听歌与播客能力**：支持无缝切歌（Gapless）、单曲 / 专辑离线下载与后台保活、睡眠定时、播客 `.spokenAudio` 语音模式与断点续播、热评浏览以及将待播清单保存为歌单。
+- **完整听歌与播客能力**：支持无缝切歌（Gapless）、单曲 / 专辑离线下载与后台保活、睡眠定时、播客 `.spokenAudio` 语音模式与断点续播、曲目严格隔离的热评浏览以及将待播清单保存为歌单。
 
 ### 深度融入 iOS / iPadOS
 - **系统媒体联动**：完整支持灵动岛、锁屏界面与控制中心播放控制及点击直达 App。
 - **本地曲库与文件互通**：自动扫描系统「文件」App 中的共享目录，支持从其他应用直接用本 App 打开音频文件或 `.zip` 插件包。
 - **系统级快捷体验**：支持 Spotlight 搜索恢复播放、桌面图标长按快捷方式（Quick Actions）、外接键盘全局快捷键（`⌘P` / `⌘←` / `⌘→` / `⌘F`），并针对 iPhone 竖屏与 iPad 全方向旋转做原生适配。
 
-### 插件生态与个性化
-- **原生插件扩展**：内置 JavaScriptCore 插件引擎，兼容 MyGo Music 插件生态，可按需扩展在线音源与账号登录；可用内容完全取决于用户自行配置的插件。
+### 现代化插件生态与个性外观
+- **原生与 TypeScript 插件引擎**：内置 JavaScriptCore 引擎与 TypeScript 自动转译支持（兼容 ESM 默认导出与别名导入），配合独立隔离的 Web 登录会话安全接入在线音源；可用内容完全取决于用户自行配置的插件。
 - **个性外观定制**：支持浅色 / 深色 / 跟随系统外观、5 套主题强调色，并支持在 **设置 → 外观** 中一键动态切换 **MyGo Music / Apple Music** 桌面图标。
 
 ## 下载与侧载安装

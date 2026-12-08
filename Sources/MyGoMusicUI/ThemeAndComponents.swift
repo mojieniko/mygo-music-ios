@@ -1098,6 +1098,7 @@ public struct EqualizerBarsView: View {
 
 public struct DailyFeatureCardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.mygoIsViewVisible) private var isViewVisible
     @Environment(\.mygoImageHeadersProvider) private var imageHeadersProvider
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1106,6 +1107,7 @@ public struct DailyFeatureCardView: View {
     public let isPlayingFromCard: Bool
     public let isQueueFromCard: Bool
     public let audioBands: [Float]
+    public var preferredHeight: CGFloat? = nil
     public let onPlay: () -> Void
     public let onOpen: () -> Void
 
@@ -1116,6 +1118,7 @@ public struct DailyFeatureCardView: View {
         isPlayingFromCard: Bool,
         isQueueFromCard: Bool = false,
         audioBands: [Float],
+        preferredHeight: CGFloat? = nil,
         onPlay: @escaping () -> Void,
         onOpen: @escaping () -> Void
     ) {
@@ -1123,6 +1126,7 @@ public struct DailyFeatureCardView: View {
         self.isPlayingFromCard = isPlayingFromCard
         self.isQueueFromCard = isQueueFromCard || isPlayingFromCard
         self.audioBands = audioBands
+        self.preferredHeight = preferredHeight
         self.onPlay = onPlay
         self.onOpen = onOpen
     }
@@ -1167,14 +1171,18 @@ public struct DailyFeatureCardView: View {
         let richColor = Color(red: colors.rich.r, green: colors.rich.g, blue: colors.rich.b)
         let glowColor = Color(red: colors.glow.r, green: colors.glow.g, blue: colors.glow.b)
         let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let isRegularWidth = (horizontalSizeClass == .regular)
+        let cardHeight: CGFloat = preferredHeight ?? (isRegularWidth ? 196 : 186)
 
         GeometryReader { geo in
             let compactLayout = geo.size.width < 355
-            let sleeveSize: CGFloat = compactLayout ? 94 : 106
-            let recordSize: CGFloat = compactLayout ? 86 : 98
-            let stackWidth: CGFloat = compactLayout ? 142 : 158
-            let trailingPadding: CGFloat = compactLayout ? 12 : 14
-            let leadingPadding: CGFloat = compactLayout ? 16 : 18
+            let bannerWideLayout = isRegularWidth && geo.size.width >= 600
+            let wideCardLayout = isRegularWidth && (geo.size.width >= 380 || preferredHeight != nil)
+            let sleeveSize: CGFloat = compactLayout ? 94 : (bannerWideLayout ? 142 : (wideCardLayout ? 132 : 106))
+            let recordSize: CGFloat = compactLayout ? 86 : (bannerWideLayout ? 130 : (wideCardLayout ? 120 : 98))
+            let stackWidth: CGFloat = compactLayout ? 142 : (bannerWideLayout ? 228 : (wideCardLayout ? 186 : 158))
+            let trailingPadding: CGFloat = compactLayout ? 12 : (bannerWideLayout ? 28 : (wideCardLayout ? 18 : 14))
+            let leadingPadding: CGFloat = compactLayout ? 16 : (bannerWideLayout ? 28 : (wideCardLayout ? 22 : 18))
             let coverCenterOffsetInStack: CGFloat = sleeveSize * 0.08
             let recordPullOut: CGFloat = isQueueFromCard ? sleeveSize * 0.34 : sleeveSize * 0.25
             let recordCenterX = geo.size.width
@@ -1206,14 +1214,14 @@ public struct DailyFeatureCardView: View {
                             .lineLimit(1)
 
                         Text(section.title ?? I18n.t("Daily Picks"))
-                            .font(.system(size: compactLayout ? 23 : 26, weight: .heavy))
+                            .font(.system(size: compactLayout ? 23 : (bannerWideLayout ? 30 : (wideCardLayout ? 28 : 26)), weight: .heavy))
                             .tracking(-0.6)
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .minimumScaleFactor(0.76)
 
                         Text(DailyFeatureCardMath.artistSummary(for: tracks))
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: bannerWideLayout ? 13.5 : 12.5, weight: .medium))
                             .foregroundStyle(.white.opacity(0.82))
                             .lineLimit(2)
                             .minimumScaleFactor(0.9)
@@ -1266,7 +1274,7 @@ public struct DailyFeatureCardView: View {
                     )
             )
         }
-        .frame(height: 186)
+        .frame(height: cardHeight)
         .animation(.easeInOut(duration: 0.55), value: resolvedDominantRGB)
         .task(id: primaryCoverURL) {
             await primaryArtLoader.load(
@@ -2374,10 +2382,19 @@ public struct CoverCardView: View {
                     cornerRadius: shadowRadius,
                     systemIcon: systemIcon
                 )
+                .overlay {
+                    if isCircular {
+                        Circle()
+                            .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
+                    } else {
+                        RoundedRectangle(cornerRadius: shadowRadius, style: .continuous)
+                            .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
+                    }
+                }
                 .background(
                     RoundedRectangle(cornerRadius: shadowRadius, style: .continuous)
                         .fill(MyGoTheme.placeholderFill)
-                        .shadow(color: .black.opacity(0.14), radius: 8, x: 0, y: 4)
+                        .shadow(color: .black.opacity(0.20), radius: 10, x: 0, y: 5)
                 )
 
                 if let onPlay {
@@ -2398,13 +2415,13 @@ public struct CoverCardView: View {
             }
 
             Text(title)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: cardSize >= 180 ? 14.5 : 13.5, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(.system(size: 12))
+                    .font(.system(size: cardSize >= 180 ? 12.5 : 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }

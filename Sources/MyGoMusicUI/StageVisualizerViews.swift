@@ -122,7 +122,10 @@ private struct StageVisualizerFrameView: View {
         )
         let dimAmount: Double = (quietResult != nil) ? 0.94 : 0.0
         let curIdx = LyricsEngine.index(in: lines, at: pos)
-        let baseFontSize = min(40.0, max(24.0, min(width * 0.078, height * 0.068)))
+        let isLargeStage = (width >= 500.0 && height >= 520.0)
+        let baseFontSize = isLargeStage
+            ? min(64.0, max(46.0, min(width * 0.092, height * 0.078)))
+            : min(40.0, max(24.0, min(width * 0.078, height * 0.068)))
 
         ZStack {
             // 1. 随音乐重低音与人声脉动的极光氛围底光（与背景烟雾浑然一体）
@@ -144,6 +147,7 @@ private struct StageVisualizerFrameView: View {
                         width: width,
                         height: height,
                         baseFontSize: baseFontSize,
+                        isLargeStage: isLargeStage,
                         accent: stageAccent,
                         rhythm: rhythm
                     )
@@ -201,6 +205,7 @@ private struct StageVisualizerFrameView: View {
         width: Double,
         height: Double,
         baseFontSize: Double,
+        isLargeStage: Bool,
         accent: Color,
         rhythm: AudioRhythmState
     ) -> some View {
@@ -283,17 +288,17 @@ private struct StageVisualizerFrameView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.bottom, 42)
+            .padding(.bottom, isLargeStage ? 78 : 42)
 
             // 底部常驻翻译与下一行预告带（瞬间移除旧行防叠字残影，再轻柔淡入新行）
             let previewIdx = curIdx >= 0 ? curIdx : (lines[0].at <= 0.35 ? 0 : -1)
-            VStack(spacing: 6) {
+            VStack(spacing: isLargeStage ? 9 : 6) {
                 Spacer()
                 if previewIdx >= 0 && previewIdx < lines.count && !lines[previewIdx].translation.isEmpty {
                     Text(lines[previewIdx].translation)
                         .id("trans-\(previewIdx)")
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.78))
+                        .font(.system(size: isLargeStage ? 20.5 : 15.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(isLargeStage ? 0.86 : 0.78))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                         .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
@@ -302,15 +307,15 @@ private struct StageVisualizerFrameView: View {
                 if previewIdx + 1 < lines.count {
                     Text(lines[previewIdx + 1].text)
                         .id("next-\(previewIdx)")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.36))
+                        .font(.system(size: isLargeStage ? 15.5 : 13, weight: .medium))
+                        .foregroundStyle(.white.opacity(isLargeStage ? 0.44 : 0.36))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 4)), removal: .identity))
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.bottom, 12)
+            .padding(.bottom, isLargeStage ? 34 : 12)
             .animation(.easeOut(duration: 0.24), value: previewIdx)
         }
     }
@@ -467,7 +472,10 @@ private struct StageFlowLineView: View {
             availableWidth: rowWrapWidth,
             marginScale: marginScale
         )
-        let verticalShift = placement.verticalShiftRatio * availableHeight
+        let rawShift = placement.verticalShiftRatio * availableHeight
+        let verticalShift = availableHeight >= 520.0
+            ? min(96.0, max(-96.0, rawShift * 0.44))
+            : rawShift
         let exitLift = (1.0 - fade) * -14.0
         let exitScale = 1.0 - (1.0 - fade) * 0.04
 

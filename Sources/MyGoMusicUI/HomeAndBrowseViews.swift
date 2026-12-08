@@ -41,10 +41,20 @@ private struct MyGoNavigateKey: EnvironmentKey {
     static let defaultValue: (NavigationTarget) -> Void = { _ in }
 }
 
+private struct MyGoUsesNativeSidebarKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 public extension EnvironmentValues {
     var mygoNavigate: (NavigationTarget) -> Void {
         get { self[MyGoNavigateKey.self] }
         set { self[MyGoNavigateKey.self] = newValue }
+    }
+
+    /// 标识当前页面是否由 iPadOS 18+ 原生 UITabBarController 侧边栏宿主承载
+    var mygoUsesNativeSidebar: Bool {
+        get { self[MyGoUsesNativeSidebarKey.self] }
+        set { self[MyGoUsesNativeSidebarKey.self] = newValue }
     }
 }
 
@@ -83,14 +93,16 @@ public struct LoadMoreButton: View {
 
 public struct HomeView: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var navPath: [NavigationTarget] = []
 
     public init() {}
 
     public var body: some View {
+        let isWidePad = (horizontalSizeClass == .regular)
         NavigationStack(path: $navPath) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
+                LazyVStack(alignment: .leading, spacing: isWidePad ? 22 : 24) {
                     if app.isLoadingHome && app.homeBrowse == nil && app.recentTracks.isEmpty {
                         ProgressView(I18n.t("Loading…"))
                             .frame(maxWidth: .infinity, minHeight: 220)
@@ -104,20 +116,34 @@ public struct HomeView: View {
                         emptyHomeState
                     }
                 }
-                .padding(.vertical, 16)
+                .padding(.top, isWidePad ? 8 : 16)
+                .padding(.bottom, isWidePad ? 96 : 16)
             }
             .background(MyGoTheme.pageBackground.ignoresSafeArea())
             .mygoTrackVerticalScroll()
             .navigationTitle(app.activeSource.info().customTitle(forBuiltin: "home") ?? I18n.t("Home"))
             #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(isWidePad ? .large : .inline)
             #endif
             .toolbar {
                 #if os(iOS)
-                ToolbarItem(placement: .topBarLeading) {
-                    SourceSwitcherMenu()
+                if !isWidePad {
+                    ToolbarItem(placement: .topBarLeading) {
+                        SourceSwitcherMenu()
+                    }
                 }
-                if let account = app.currentAccount {
+                if isWidePad {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        SourceSwitcherMenu()
+                        if let account = app.currentAccount {
+                            HomeAccountToolbarPill(account: account) {
+                                if let page = account.page, !page.isEmpty {
+                                    navPath.append(NavigationTarget.browse(page: page, title: I18n.t("My Page")))
+                                }
+                            }
+                        }
+                    }
+                } else if let account = app.currentAccount {
                     ToolbarItem(placement: .topBarTrailing) {
                         HomeAccountToolbarPill(account: account) {
                             if let page = account.page, !page.isEmpty {
@@ -425,6 +451,8 @@ private struct HomeAccountToolbarPill: View {
 
 public struct BrowseSectionsStack: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var measuredWidth: CGFloat = 1040
     public let sections: [MusicSection]
     public let isHome: Bool
     public let onNavigate: (NavigationTarget) -> Void
@@ -436,63 +464,108 @@ public struct BrowseSectionsStack: View {
     }
 
     public var body: some View {
-        let firstTrackSectionIndex = isHome ? sections.firstIndex(where: { !($0.tracks ?? []).isEmpty }) : nil
+        let isWidePad = (horizontalSizeClass == .regular)
+        let sidePad: CGFloat = isWidePad ? 20 : 16
+        let cardSpacing: CGFloat = isWidePad ? 20 : 16
+        let padGridCols: Int = measuredWidth >= 820 ? 4 : 3
+        let dynamicPadCardSize: CGFloat = max(
+            176,
+            min(248, floor((max(680, measuredWidth) - sidePad * 2 - cardSpacing * CGFloat(padGridCols - 1)) / CGFloat(padGridCols)))
+        )
+        let cardSize: CGFloat = isWidePad ? dynamicPadCardSize : 148
+        let sectionTitleSize: CGFloat = isWidePad ? 22 : 19
 
-        ForEach(Array(sections.enumerated()), id: \.offset) { idx, section in
-            let isLeadFeature = idx == firstTrackSectionIndex && !(section.tracks ?? []).isEmpty
-            VStack(alignment: .leading, spacing: 12) {
-                // 首页第一个歌曲分区展示为 3 封面错落黑胶 Hero 卡片（对应 ui_daily.go）
-                if isLeadFeature {
-                    HomeSectionFeatureCard(section: section, onNavigate: onNavigate)
-                        .padding(.horizontal, 16)
-                } else if let title = section.title, !title.isEmpty {
-                    HStack {
-                        Text(title)
-                            .font(.system(size: 19, weight: .bold))
-                        Spacer()
-                        if let morePage = section.morePage, !morePage.isEmpty {
+        let firstTrackSectionIndex = isHome ? sections.firstIndex(where: { !($0.tracks ?? []).isEmpty }) : nil
+        let orderedSections: [(offset: Int, element: MusicSection)] = {
+            let enumerated = Array(sections.enumerated())
+            guard let leadIdx = firstTrackSectionIndex, leadIdx > 0 else {
+                return enumerated
+            }
+            return [enumerated[leadIdx]] + enumerated.filter { $0.offset != leadIdx }
+        }()
+
+        VStack(alignment: .leading, spacing: isWidePad ? 22 : 24) {
+            ForEach(orderedSections, id: \.offset) { idx, section in
+                let isLeadFeature = idx == firstTrackSectionIndex && !(section.tracks ?? []).isEmpty
+                VStack(alignment: .leading, spacing: isWidePad ? 14 : 12) {
+                    // 首页第一个歌曲分区展示为黑胶 Hero 主卡（iPad 宽屏下保持端正紧凑横幅，绝不与下方专辑重复）
+                    if isLeadFeature {
+                        HomeSectionFeatureCard(
+                            section: section,
+                            preferredHeight: isWidePad ? 196 : nil,
+                            onNavigate: onNavigate
+                        )
+                        .padding(.horizontal, sidePad)
+                    } else if let title = section.title, !title.isEmpty {
+                    HStack(spacing: 6) {
+                        if isWidePad, let morePage = section.morePage, !morePage.isEmpty {
                             NavigationLink(value: NavigationTarget.browse(page: morePage, title: title)) {
-                                Text(I18n.t("See All"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(MyGoTheme.accent)
+                                HStack(spacing: 5) {
+                                    Text(title)
+                                        .font(.system(size: sectionTitleSize, weight: .bold))
+                                        .foregroundStyle(.primary)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .buttonStyle(.plain)
+                            Spacer()
+                        } else {
+                            Text(title)
+                                .font(.system(size: sectionTitleSize, weight: .bold))
+                            Spacer()
+                            if let morePage = section.morePage, !morePage.isEmpty {
+                                NavigationLink(value: NavigationTarget.browse(page: morePage, title: title)) {
+                                    Text(I18n.t("See All"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(MyGoTheme.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, sidePad)
                 }
 
-                // 歌曲列表（首部已提升为 Hero 卡片的分区不再重复平铺单曲行；全面 Lazy 虚拟化渲染）
+                // 歌曲列表（iPad 宽屏采用 Apple Music 多列紧凑快速播放网格，iPhone 保持单列 Lazy 虚拟化渲染）
                 if !isLeadFeature, let tracks = section.tracks, !tracks.isEmpty {
-                    LazyTrackRowsView(tracks: tracks) { list, tIdx in
-                        app.player.playTrack(list, at: tIdx)
+                    if isWidePad {
+                        HomeWideTrackColumnsShelf(tracks: tracks, sidePad: sidePad) { list, tIdx in
+                            app.player.playTrack(list, at: tIdx)
+                        }
+                    } else {
+                        LazyTrackRowsView(tracks: tracks) { list, tIdx in
+                            app.player.playTrack(list, at: tIdx)
+                        }
                     }
                 }
 
                     // 专辑横向卡片栏
                     if let albums = section.albums, !albums.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 16) {
+                            LazyHStack(spacing: cardSpacing) {
                                 ForEach(albums) { album in
                                     NavigationLink(value: NavigationTarget.album(id: album.id, name: album.name)) {
                                         CoverCardView(
                                             title: album.name,
                                             subtitle: album.artistNames.isEmpty ? album.released : album.artistNames,
                                             imageURL: album.imageUrl,
-                                            systemIcon: "opticaldisc"
+                                            systemIcon: "opticaldisc",
+                                            cardSize: cardSize
                                         )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, sidePad)
                         }
                     }
 
                     // 歌手横向圆形卡片栏
                     if let artists = section.artists, !artists.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 16) {
+                            LazyHStack(spacing: cardSpacing) {
                                 ForEach(artists) { artist in
                                     NavigationLink(value: NavigationTarget.artist(id: artist.id, name: artist.name)) {
                                         CoverCardView(
@@ -500,66 +573,70 @@ public struct BrowseSectionsStack: View {
                                             subtitle: I18n.t("Artist"),
                                             imageURL: artist.imageUrl,
                                             systemIcon: "person.wave.2",
-                                            isCircular: true
+                                            isCircular: true,
+                                            cardSize: cardSize
                                         )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, sidePad)
                         }
                     }
 
                     // 歌单横向卡片栏
                     if let playlists = section.playlists, !playlists.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 16) {
+                            LazyHStack(spacing: cardSpacing) {
                                 ForEach(playlists) { pl in
                                     NavigationLink(value: NavigationTarget.playlist(id: pl.id, name: pl.name)) {
                                         CoverCardView(
                                             title: pl.name,
                                             subtitle: pl.trackCount.map(I18n.songs) ?? pl.owner,
                                             imageURL: pl.imageUrl,
-                                            systemIcon: "music.note.list"
+                                            systemIcon: "music.note.list",
+                                            cardSize: cardSize
                                         )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, sidePad)
                         }
                     }
 
                     // 播客横向卡片栏
                     if let shows = section.shows, !shows.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 16) {
+                            LazyHStack(spacing: cardSpacing) {
                                 ForEach(shows) { show in
                                     NavigationLink(value: NavigationTarget.show(id: show.id, name: show.name)) {
                                         CoverCardView(
                                             title: show.name,
                                             subtitle: show.publisher ?? show.episodeCount.map(I18n.episodes),
                                             imageURL: show.imageUrl,
-                                            systemIcon: "mic.fill"
+                                            systemIcon: "mic.fill",
+                                            cardSize: cardSize
                                         )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, sidePad)
                         }
                     }
 
                     // 电台卡片栏（支持点击卡片任何位置及播放按钮）
                     if let stations = section.stations, !stations.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 16) {
+                            LazyHStack(spacing: cardSpacing) {
                                 ForEach(stations) { station in
                                     CoverCardView(
                                         title: station.name,
                                         subtitle: station.description ?? I18n.t("Radio"),
                                         imageURL: station.imageUrl,
                                         systemIcon: "dot.radiowaves.left.and.right",
+                                        cardSize: cardSize,
                                         onPlay: {
                                             Task { await app.startStation(station) }
                                         },
@@ -569,7 +646,7 @@ public struct BrowseSectionsStack: View {
                                     )
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, sidePad)
                         }
                     }
 
@@ -609,8 +686,88 @@ public struct BrowseSectionsStack: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, sidePad)
                     }
+                }
+            }
+        }
+        .background {
+            if isWidePad {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            if proxy.size.width > 0 { measuredWidth = proxy.size.width }
+                        }
+                        .mygoOnChange(of: proxy.size.width) { _, newW in
+                            if newW > 0 { measuredWidth = newW }
+                        }
+                }
+            }
+        }
+    }
+}
+
+/// iPadOS 宽屏 Apple Music 风格多列紧凑「快速播放 / 歌曲」货架（自动抵消 TrackRowView 内部 12pt 边距，全线垂直对齐）
+private struct HomeWideTrackColumnsShelf: View {
+    let tracks: [Track]
+    let sidePad: CGFloat
+    let onPlayTrack: ([Track], Int) -> Void
+
+    private var columnGroups: [[(offset: Int, element: Track)]] {
+        let enumerated = Array(tracks.enumerated())
+        let perCol: Int
+        if enumerated.count <= 4 {
+            perCol = 2
+        } else if enumerated.count <= 6 {
+            perCol = (enumerated.count + 1) / 2
+        } else {
+            perCol = 3
+        }
+        var groups: [[(offset: Int, element: Track)]] = []
+        var idx = 0
+        while idx < enumerated.count {
+            let end = min(idx + perCol, enumerated.count)
+            groups.append(Array(enumerated[idx..<end]))
+            idx = end
+        }
+        return groups
+    }
+
+    var body: some View {
+        let groups = columnGroups
+        let outerPad = max(0, sidePad - 12)
+        if groups.count <= 2 {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: max(1, groups.count)),
+                spacing: 0
+            ) {
+                ForEach(Array(groups.enumerated()), id: \.offset) { _, colItems in
+                    trackColumn(colItems)
+                }
+            }
+            .padding(.horizontal, outerPad)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(groups.enumerated()), id: \.offset) { _, colItems in
+                        trackColumn(colItems)
+                            .frame(width: 348)
+                    }
+                }
+                .padding(.horizontal, outerPad)
+            }
+        }
+    }
+
+    private func trackColumn(_ colItems: [(offset: Int, element: Track)]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(colItems.enumerated()), id: \.element.element.compositeKey) { rowIdx, item in
+                if rowIdx > 0 {
+                    Divider().padding(.leading, 62)
+                }
+                TrackRowView(track: item.element) {
+                    onPlayTrack(tracks, item.offset)
+                }
             }
         }
     }
@@ -620,6 +777,7 @@ public struct BrowseSectionsStack: View {
 private struct HomeSectionFeatureCard: View {
     @EnvironmentObject private var app: AppModel
     let section: MusicSection
+    var preferredHeight: CGFloat? = nil
     let onNavigate: (NavigationTarget) -> Void
 
     var body: some View {
@@ -636,6 +794,7 @@ private struct HomeSectionFeatureCard: View {
             isPlayingFromCard: isPlayingFromHere,
             isQueueFromCard: isQueueActive,
             audioBands: isPlayingFromHere ? app.player.audioBands : [0.2, 0.2, 0.2, 0.2],
+            preferredHeight: preferredHeight,
             onPlay: {
                 if isQueueActive {
                     app.player.togglePlay()
@@ -886,6 +1045,7 @@ public struct SectionTracksPageView: View {
 
 public struct AlbumDetailView: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.mygoNavigate) private var navigate
     public let albumID: String
     public let fallbackName: String
@@ -928,32 +1088,52 @@ public struct AlbumDetailView: View {
                 let primaryArtist = page.album.artists?.first(where: { !$0.id.isEmpty })
 
                 LazyVStack(spacing: 18) {
-                    VStack(spacing: 16) {
-                        ParallaxDetailHeaderView(
+                    if horizontalSizeClass == .regular {
+                        WidePadDetailHeaderView(
                             title: page.album.name,
                             subtitle: metaLine,
                             accentSubtitle: page.album.artistNames,
                             artworkURL: page.album.imageUrl,
-                            artworkSize: 236,
+                            hasTracks: !tracks.isEmpty,
                             onAccentSubtitleTap: primaryArtist.map { artist in
                                 {
                                     navigate(.artist(id: artist.id, name: artist.name, sourceID: targetSourceID))
                                 }
                             },
-                            isCollapsed: $isHeaderCollapsed
-                        )
-                        .padding(.top, 10)
-
-                        AppleMusicPlayShuffleBar(
-                            hasTracks: !tracks.isEmpty,
                             onPlay: { app.player.playQueue(tracks, start: 0) },
                             onShuffle: { app.player.playShuffled(tracks) }
                         )
+                        .padding(.horizontal, 28)
+                        .padding(.top, 12)
+                    } else {
+                        VStack(spacing: 16) {
+                            ParallaxDetailHeaderView(
+                                title: page.album.name,
+                                subtitle: metaLine,
+                                accentSubtitle: page.album.artistNames,
+                                artworkURL: page.album.imageUrl,
+                                artworkSize: 236,
+                                onAccentSubtitleTap: primaryArtist.map { artist in
+                                    {
+                                        navigate(.artist(id: artist.id, name: artist.name, sourceID: targetSourceID))
+                                    }
+                                },
+                                isCollapsed: $isHeaderCollapsed
+                            )
+                            .padding(.top, 10)
+
+                            AppleMusicPlayShuffleBar(
+                                hasTracks: !tracks.isEmpty,
+                                onPlay: { app.player.playQueue(tracks, start: 0) },
+                                onShuffle: { app.player.playShuffled(tracks) }
+                            )
+                        }
                     }
 
                     LazyTrackRowsView(tracks: tracks, isSelecting: $isSelecting) { list, idx in
                         app.player.playTrack(list, at: idx)
                     }
+                    .padding(.horizontal, horizontalSizeClass == .regular ? 12 : 0)
                 }
                 .padding(.bottom, 20)
             }
@@ -1319,6 +1499,7 @@ public struct ArtistDetailView: View {
 
 public struct PlaylistDetailView: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     public let playlistID: String
     public let fallbackName: String
 
@@ -1341,23 +1522,38 @@ public struct PlaylistDetailView: View {
                 let canMove = isOwner && app.activeSource.can("movePlaylistTrack")
 
                 LazyVStack(spacing: 18) {
-                    VStack(spacing: 16) {
-                        let descPart = (pl.description?.isEmpty == false) ? " · \(pl.description!)" : ""
-                        ParallaxDetailHeaderView(
+                    let descPart = (pl.description?.isEmpty == false) ? " · \(pl.description!)" : ""
+                    if horizontalSizeClass == .regular {
+                        WidePadDetailHeaderView(
                             title: pl.name,
                             subtitle: I18n.songs(tracks.count) + descPart,
+                            accentSubtitle: nil,
                             artworkURL: pl.imageUrl,
-                            artworkSize: 226,
-                            isCollapsed: $isHeaderCollapsed
+                            hasTracks: !tracks.isEmpty,
+                            onAccentSubtitleTap: nil,
+                            onPlay: { app.player.playQueue(tracks, start: 0) },
+                            onShuffle: { app.player.playShuffled(tracks) }
                         )
-                        .padding(.top, 10)
-
-                        if !tracks.isEmpty {
-                            AppleMusicPlayShuffleBar(
-                                hasTracks: !tracks.isEmpty,
-                                onPlay: { app.player.playQueue(tracks, start: 0) },
-                                onShuffle: { app.player.playShuffled(tracks) }
+                        .padding(.horizontal, 28)
+                        .padding(.top, 12)
+                    } else {
+                        VStack(spacing: 16) {
+                            ParallaxDetailHeaderView(
+                                title: pl.name,
+                                subtitle: I18n.songs(tracks.count) + descPart,
+                                artworkURL: pl.imageUrl,
+                                artworkSize: 226,
+                                isCollapsed: $isHeaderCollapsed
                             )
+                            .padding(.top, 10)
+
+                            if !tracks.isEmpty {
+                                AppleMusicPlayShuffleBar(
+                                    hasTracks: !tracks.isEmpty,
+                                    onPlay: { app.player.playQueue(tracks, start: 0) },
+                                    onShuffle: { app.player.playShuffled(tracks) }
+                                )
+                            }
                         }
                     }
 
@@ -1754,5 +1950,104 @@ public struct SubscribedPodcastsPageView: View {
         .background(MyGoTheme.pageBackground.ignoresSafeArea())
         .mygoTrackVerticalScroll()
         .navigationTitle(app.activeSource.info().customTitle(forBuiltin: "shows") ?? I18n.t("Podcasts"))
+    }
+}
+
+/// iPadOS 宽屏详情页 Apple Music 级左右双栏头图（左 244pt 大封面 + 右标题/歌手/定宽播放与随机播放按钮）
+private struct WidePadDetailHeaderView: View {
+    let title: String
+    let subtitle: String
+    let accentSubtitle: String?
+    let artworkURL: String?
+    let hasTracks: Bool
+    let onAccentSubtitleTap: (() -> Void)?
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 28) {
+            ArtworkView(
+                urlString: artworkURL,
+                pixelSize: 640,
+                size: 244,
+                cornerRadius: 14,
+                systemIcon: "opticaldisc"
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 20, x: 0, y: 10)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if let accentSubtitle, !accentSubtitle.isEmpty {
+                    if let onAccentSubtitleTap {
+                        Button(action: onAccentSubtitleTap) {
+                            Text(accentSubtitle)
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(MyGoTheme.accent)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(accentSubtitle)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(MyGoTheme.accent)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 14)
+
+                if hasTracks {
+                    HStack(spacing: 14) {
+                        Button {
+                            MyGoHaptics.impact(.medium)
+                            onPlay()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                Text(I18n.t("Play"))
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .frame(width: 148, height: 46)
+                            .background(MyGoTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            MyGoHaptics.impact(.light)
+                            onShuffle()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 14, weight: .bold))
+                                Text(I18n.t("Shuffle"))
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(MyGoTheme.accent)
+                            .frame(width: 148, height: 46)
+                            .mygoElevatedSurface(cornerRadius: 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 244, alignment: .bottomLeading)
+        }
     }
 }

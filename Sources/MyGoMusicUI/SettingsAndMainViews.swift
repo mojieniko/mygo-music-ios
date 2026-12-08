@@ -3527,6 +3527,9 @@ public struct MainView: View {
 
         private var tabHostingControllers: [Int: UIHostingController<AnyView>] = [:]
         private var tabRootConfigs: [Int: TabRootConfig] = [:]
+        private var padSidebarTabsByID: [String: AnyObject] = [:]
+        private var padSidebarChildControllers: [String: UIHostingController<AnyView>] = [:]
+        private var hasAppliedInitialPadSidebarState: Bool = false
         private var nowPlayingContentVC: NowPlayingPopupContentHostingController?
 
         private var needsCollapsedPanelFrame = false
@@ -3569,9 +3572,26 @@ public struct MainView: View {
             configurePopupDefaults()
         }
 
+        private var usesPadTabSidebar: Bool {
+            if #available(iOS 18.0, *) {
+                return traitCollection.userInterfaceIdiom == .pad
+            }
+            return false
+        }
+
+        private var isWidePadPopupBar: Bool {
+            traitCollection.userInterfaceIdiom == .pad && traitCollection.horizontalSizeClass == .regular
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             hasAppearedOnce = true
+            if #available(iOS 18.0, *), usesPadTabSidebar, !hasAppliedInitialPadSidebarState {
+                hasAppliedInitialPadSidebarState = true
+                if traitCollection.horizontalSizeClass == .regular {
+                    sidebar.isHidden = false
+                }
+            }
             syncPopupPresentationAndItems()
         }
 
@@ -3613,7 +3633,8 @@ public struct MainView: View {
 
         override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
             super.traitCollectionDidChange(previousTraitCollection)
-            if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle ||
+                previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
                 if let rep = latestRepresentable {
                     applyTabBarAppearanceIfNeeded(representable: rep, force: true)
                 }
@@ -3632,7 +3653,7 @@ public struct MainView: View {
             popupBar.delegate = self
             popupBar.allowHapticFeedbackGenerationOnItemPaging = true
             popupBar.imageView.contentMode = .scaleAspectFill
-            popupBar.imageView.cornerRadius = 7.5
+            popupBar.imageView.cornerRadius = isWidePadPopupBar ? 8.5 : 7.5
             popupContentView.popupCloseButtonStyle = .none
             popupContentView.isTranslucent = false
             popupContentView.backgroundEffect = nil
@@ -3717,11 +3738,23 @@ public struct MainView: View {
 
         private func syncTabLocalizationIfNeeded() {
             let marker = I18n.t("Home")
-            for tabID in Self.tabOrder {
-                guard let hc = tabHostingControllers[tabID] else { continue }
-                let nextTitle = localizedTabTitle(for: tabID)
-                if hc.tabBarItem.title != nextTitle {
-                    hc.tabBarItem.title = nextTitle
+            if #available(iOS 18.0, *), usesPadTabSidebar {
+                (padSidebarTabsByID["tab.home"] as? UITab)?.title = I18n.t("Home")
+                (padSidebarTabsByID["tab.library"] as? UITabGroup)?.title = I18n.t("Library")
+                (padSidebarTabsByID["tab.library.all"] as? UITab)?.title = I18n.t("Recently Added")
+                (padSidebarTabsByID["tab.library.liked"] as? UITab)?.title = I18n.t("Liked Songs")
+                (padSidebarTabsByID["tab.library.albums"] as? UITab)?.title = I18n.t("Albums")
+                (padSidebarTabsByID["tab.library.songs"] as? UITab)?.title = I18n.t("Songs")
+                (padSidebarTabsByID["tab.library.artists"] as? UITab)?.title = I18n.t("Artists")
+                (padSidebarTabsByID["tab.settings.group"] as? UITabGroup)?.title = I18n.t("More")
+                (padSidebarTabsByID["tab.settings"] as? UITab)?.title = I18n.t("Settings")
+            } else {
+                for tabID in Self.tabOrder {
+                    guard let hc = tabHostingControllers[tabID] else { continue }
+                    let nextTitle = localizedTabTitle(for: tabID)
+                    if hc.tabBarItem.title != nextTitle {
+                        hc.tabBarItem.title = nextTitle
+                    }
                 }
             }
             if lastAppliedLanguageMarker != marker {
@@ -3748,6 +3781,180 @@ public struct MainView: View {
         }
 
         private func ensureTabViewControllers(representable: IOSPopupMainHost) {
+            if #available(iOS 18.0, *), usesPadTabSidebar {
+                if !tabs.isEmpty {
+                    return
+                }
+                let isPopupOpen = representable.app.isNowPlayingPresented
+                for tabID in [0, 1, 2, 3] {
+                    let isActive = (tabID == representable.tabStore.selectedTab) && !isPopupOpen
+                    let hc = UIHostingController(
+                        rootView: representable.buildTabRootView(
+                            index: tabID,
+                            isActive: isActive,
+                            usesNativeSidebar: true
+                        )
+                    )
+                    hc.view.backgroundColor = .clear
+                    tabHostingControllers[tabID] = hc
+                    tabRootConfigs[tabID] = TabRootConfig(
+                        isActive: isActive,
+                        accentPreset: representable.accentPreset,
+                        preferredScheme: representable.preferredScheme
+                    )
+                }
+
+                let homeTab = UITab(
+                    title: I18n.t("Home"),
+                    image: UIImage(systemName: "house"),
+                    identifier: "tab.home"
+                ) { [weak self] _ in
+                    self?.tabHostingControllers[0] ?? UIViewController()
+                }
+                homeTab.preferredPlacement = .fixed
+                homeTab.allowsHiding = false
+
+                let searchTab = UISearchTab { [weak self] _ in
+                    self?.tabHostingControllers[1] ?? UIViewController()
+                }
+                searchTab.preferredPlacement = .fixed
+                searchTab.allowsHiding = false
+
+                let libAllTab = UITab(
+                    title: I18n.t("Recently Added"),
+                    image: UIImage(systemName: "clock"),
+                    identifier: "tab.library.all"
+                ) { [weak self] _ in
+                    self?.tabHostingControllers[2] ?? UIViewController()
+                }
+                libAllTab.preferredPlacement = .sidebarOnly
+                libAllTab.allowsHiding = false
+
+                let libLikedHC = UIHostingController(
+                    rootView: representable.buildSidebarChildView(titleKey: "Liked Songs") {
+                        AnyView(LikedSongsView())
+                    }
+                )
+                libLikedHC.view.backgroundColor = .clear
+                padSidebarChildControllers["tab.library.liked"] = libLikedHC
+                let libLikedTab = UITab(
+                    title: I18n.t("Liked Songs"),
+                    image: UIImage(systemName: "heart"),
+                    identifier: "tab.library.liked"
+                ) { _ in libLikedHC }
+                libLikedTab.preferredPlacement = .sidebarOnly
+                libLikedTab.allowsHiding = false
+
+                let libAlbumsHC = UIHostingController(
+                    rootView: representable.buildSidebarChildView(titleKey: "Albums") {
+                        AnyView(BrowsePageView(page: "albums", fallbackTitle: I18n.t("Albums")))
+                    }
+                )
+                libAlbumsHC.view.backgroundColor = .clear
+                padSidebarChildControllers["tab.library.albums"] = libAlbumsHC
+                let libAlbumsTab = UITab(
+                    title: I18n.t("Albums"),
+                    image: UIImage(systemName: "square.stack"),
+                    identifier: "tab.library.albums"
+                ) { _ in libAlbumsHC }
+                libAlbumsTab.preferredPlacement = .sidebarOnly
+                libAlbumsTab.allowsHiding = false
+
+                let libSongsHC = UIHostingController(
+                    rootView: representable.buildSidebarChildView(titleKey: "Songs") {
+                        AnyView(BrowsePageView(page: "songs", fallbackTitle: I18n.t("Songs")))
+                    }
+                )
+                libSongsHC.view.backgroundColor = .clear
+                padSidebarChildControllers["tab.library.songs"] = libSongsHC
+                let libSongsTab = UITab(
+                    title: I18n.t("Songs"),
+                    image: UIImage(systemName: "music.note"),
+                    identifier: "tab.library.songs"
+                ) { _ in libSongsHC }
+                libSongsTab.preferredPlacement = .sidebarOnly
+                libSongsTab.allowsHiding = false
+
+                let libArtistsHC = UIHostingController(
+                    rootView: representable.buildSidebarChildView(titleKey: "Artists") {
+                        AnyView(BrowsePageView(page: "artists", fallbackTitle: I18n.t("Artists")))
+                    }
+                )
+                libArtistsHC.view.backgroundColor = .clear
+                padSidebarChildControllers["tab.library.artists"] = libArtistsHC
+                let libArtistsTab = UITab(
+                    title: I18n.t("Artists"),
+                    image: UIImage(systemName: "music.mic"),
+                    identifier: "tab.library.artists"
+                ) { _ in libArtistsHC }
+                libArtistsTab.preferredPlacement = .sidebarOnly
+                libArtistsTab.allowsHiding = false
+
+                let libraryGroup = UITabGroup(
+                    title: I18n.t("Library"),
+                    image: UIImage(named: "LibraryTabNote") ?? UIImage(systemName: "music.note.square.stack"),
+                    identifier: "tab.library",
+                    children: [libAllTab, libLikedTab, libAlbumsTab, libSongsTab, libArtistsTab]
+                ) { [weak self] _ in
+                    self?.tabHostingControllers[2] ?? UIViewController()
+                }
+                libraryGroup.sidebarAppearance = .rootSection
+                libraryGroup.allowsReordering = false
+                libraryGroup.allowsHiding = false
+                libraryGroup.preferredPlacement = .fixed
+                libraryGroup.defaultChildIdentifier = "tab.library.all"
+
+                let settingsTab = UITab(
+                    title: I18n.t("Settings"),
+                    image: UIImage(systemName: "gearshape"),
+                    identifier: "tab.settings"
+                ) { [weak self] _ in
+                    self?.tabHostingControllers[3] ?? UIViewController()
+                }
+                settingsTab.preferredPlacement = .sidebarOnly
+                settingsTab.allowsHiding = false
+
+                let settingsGroup = UITabGroup(
+                    title: I18n.t("More"),
+                    image: UIImage(systemName: "gearshape"),
+                    identifier: "tab.settings.group",
+                    children: [settingsTab]
+                ) { [weak self] _ in
+                    self?.tabHostingControllers[3] ?? UIViewController()
+                }
+                settingsGroup.sidebarAppearance = .rootSection
+                settingsGroup.allowsReordering = false
+                settingsGroup.allowsHiding = false
+                settingsGroup.preferredPlacement = .fixed
+                settingsGroup.defaultChildIdentifier = "tab.settings"
+
+                padSidebarTabsByID = [
+                    "tab.home": homeTab,
+                    "tab.search": searchTab,
+                    "tab.library": libraryGroup,
+                    "tab.library.all": libAllTab,
+                    "tab.library.liked": libLikedTab,
+                    "tab.library.albums": libAlbumsTab,
+                    "tab.library.songs": libSongsTab,
+                    "tab.library.artists": libArtistsTab,
+                    "tab.settings.group": settingsGroup,
+                    "tab.settings": settingsTab
+                ]
+
+                self.tabs = [homeTab, searchTab, libraryGroup, settingsGroup]
+                self.mode = .tabSidebar
+                self.sidebar.preferredLayout = .automatic
+                if traitCollection.horizontalSizeClass == .regular && !hasAppliedInitialPadSidebarState {
+                    hasAppliedInitialPadSidebarState = true
+                    self.sidebar.isHidden = false
+                }
+                if let initialTab = padTab(forTabID: representable.tabStore.selectedTab) {
+                    self.selectedTab = initialTab
+                }
+                lastSelectedTabID = representable.tabStore.selectedTab
+                return
+            }
+
             if tabHostingControllers.count == Self.tabOrder.count {
                 return
             }
@@ -3770,6 +3977,27 @@ public struct MainView: View {
                 selectedIndex = initialIdx
                 lastSelectedTabID = representable.tabStore.selectedTab
             }
+        }
+
+        @available(iOS 18.0, *)
+        private func padTab(forTabID tabID: Int) -> UITab? {
+            switch tabID {
+            case 0: return padSidebarTabsByID["tab.home"] as? UITab
+            case 1: return padSidebarTabsByID["tab.search"] as? UITab
+            case 2: return padSidebarTabsByID["tab.library.all"] as? UITab
+            case 3: return padSidebarTabsByID["tab.settings"] as? UITab
+            default: return padSidebarTabsByID["tab.home"] as? UITab
+            }
+        }
+
+        @available(iOS 18.0, *)
+        private func tabID(forPadTab tab: UITab?) -> Int {
+            guard let id = tab?.identifier else { return 0 }
+            if id == "tab.home" { return 0 }
+            if id == "tab.search" || tab is UISearchTab { return 1 }
+            if id.hasPrefix("tab.library") { return 2 }
+            if id.hasPrefix("tab.settings") { return 3 }
+            return 0
         }
 
         private func makeTabBarItem(for tabID: Int) -> UITabBarItem {
@@ -3803,8 +4031,17 @@ public struct MainView: View {
         private func syncTabSelectionAndContent() {
             guard let rep = latestRepresentable else { return }
             let selectedTab = rep.tabStore.selectedTab
-            if let targetIdx = Self.tabOrder.firstIndex(of: selectedTab), selectedIndex != targetIdx {
-                selectedIndex = targetIdx
+            let useSidebar = usesPadTabSidebar
+
+            if #available(iOS 18.0, *), useSidebar {
+                let currentPadTabID = tabID(forPadTab: self.selectedTab)
+                if currentPadTabID != selectedTab, let target = padTab(forTabID: selectedTab) {
+                    self.selectedTab = target
+                }
+            } else {
+                if let targetIdx = Self.tabOrder.firstIndex(of: selectedTab), selectedIndex != targetIdx {
+                    selectedIndex = targetIdx
+                }
             }
             lastSelectedTabID = selectedTab
 
@@ -3818,17 +4055,32 @@ public struct MainView: View {
                     preferredScheme: rep.preferredScheme
                 )
                 if tabRootConfigs[tabID] != targetConfig {
-                    hc.rootView = rep.buildTabRootView(index: tabID, isActive: isActive)
+                    hc.rootView = rep.buildTabRootView(
+                        index: tabID,
+                        isActive: isActive,
+                        usesNativeSidebar: useSidebar
+                    )
                     tabRootConfigs[tabID] = targetConfig
                 }
             }
         }
 
         private func syncTabBadges() {
-            guard let rep = latestRepresentable,
-                  let settingsVC = tabHostingControllers[3] else { return }
+            guard let rep = latestRepresentable else { return }
             let count = rep.app.availablePluginUpdateCount
             let nextBadge = count > 0 ? "\(count)" : nil
+            if #available(iOS 18.0, *), usesPadTabSidebar,
+               let settingsTab = padSidebarTabsByID["tab.settings"] as? UITab {
+                if settingsTab.badgeValue != nextBadge {
+                    settingsTab.badgeValue = nextBadge
+                }
+                if let settingsGroup = padSidebarTabsByID["tab.settings.group"] as? UITabGroup,
+                   settingsGroup.badgeValue != nextBadge {
+                    settingsGroup.badgeValue = nextBadge
+                }
+                return
+            }
+            guard let settingsVC = tabHostingControllers[3] else { return }
             if settingsVC.tabBarItem.badgeValue != nextBadge {
                 settingsVC.tabBarItem.badgeValue = nextBadge
             }
@@ -3903,17 +4155,18 @@ public struct MainView: View {
             appearance.floatingBackgroundColor = nil
 
             var titleAttrs = AttributeContainer()
-            titleAttrs.uiKit.font = UIFont.systemFont(ofSize: 14.5, weight: .semibold)
+            titleAttrs.uiKit.font = UIFont.systemFont(ofSize: isWidePadPopupBar ? 15.5 : 14.5, weight: .semibold)
             titleAttrs.uiKit.foregroundColor = isDark ? UIColor.white : UIColor.label
             appearance.titleTextAttributes = titleAttrs
 
             var subtitleAttrs = AttributeContainer()
-            subtitleAttrs.uiKit.font = UIFont.systemFont(ofSize: 12.5, weight: .regular)
+            subtitleAttrs.uiKit.font = UIFont.systemFont(ofSize: isWidePadPopupBar ? 13.0 : 12.5, weight: .regular)
             subtitleAttrs.uiKit.foregroundColor = isDark
                 ? UIColor(white: 0.78, alpha: 0.88)
                 : UIColor.secondaryLabel
             appearance.subtitleTextAttributes = subtitleAttrs
 
+            popupBar.imageView.cornerRadius = isWidePadPopupBar ? 8.5 : 7.5
             popupBar.standardAppearance = appearance
             popupBar.tintColor = isDark ? .white : .label
             syncPopupBarButtons(force: true)
@@ -4065,13 +4318,15 @@ public struct MainView: View {
             systemName: String,
             accessibilityLabel: String,
             tintColor: UIColor,
+            pointSize: CGFloat = 15.5,
+            width: CGFloat = 32,
             action: Selector
         ) -> UIBarButtonItem {
-            let config = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .semibold)
+            let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
             let button = UIButton(type: .system)
             button.setImage(UIImage(systemName: systemName, withConfiguration: config), for: .normal)
             button.tintColor = tintColor
-            button.frame = CGRect(x: 0, y: 0, width: 32, height: 36)
+            button.frame = CGRect(x: 0, y: 0, width: width, height: 36)
             button.accessibilityLabel = accessibilityLabel
             button.addTarget(self, action: action, for: .touchUpInside)
             return UIBarButtonItem(customView: button)
@@ -4079,20 +4334,42 @@ public struct MainView: View {
 
         private func buildTrailingBarButtonItems(isPlaying: Bool) -> [UIBarButtonItem] {
             let iconTint: UIColor = resolvedDarkStyle() ? .white : .label
+            let widePad = isWidePadPopupBar
+            let pointSize: CGFloat = widePad ? 16.5 : 15.5
+            let btnWidth: CGFloat = widePad ? 36 : 32
             let playPauseItem = makeCompactBarButton(
                 systemName: isPlaying ? "pause.fill" : "play.fill",
                 accessibilityLabel: I18n.t(isPlaying ? "Pause" : "Play"),
                 tintColor: iconTint,
+                pointSize: pointSize,
+                width: btnWidth,
                 action: #selector(handleBarPlayPauseTap)
             )
-            let spacerItem = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
-            spacerItem.width = 4
             let nextItem = makeCompactBarButton(
                 systemName: "forward.fill",
                 accessibilityLabel: I18n.t("Next"),
                 tintColor: iconTint,
+                pointSize: pointSize,
+                width: btnWidth,
                 action: #selector(handleBarNextTap)
             )
+            if widePad {
+                let prevItem = makeCompactBarButton(
+                    systemName: "backward.fill",
+                    accessibilityLabel: I18n.t("Previous Track"),
+                    tintColor: iconTint,
+                    pointSize: pointSize,
+                    width: btnWidth,
+                    action: #selector(handleBarPreviousTap)
+                )
+                let gap1 = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+                gap1.width = 6
+                let gap2 = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+                gap2.width = 6
+                return [prevItem, gap1, playPauseItem, gap2, nextItem]
+            }
+            let spacerItem = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+            spacerItem.width = 4
             return [playPauseItem, spacerItem, nextItem]
         }
 
@@ -4116,6 +4393,11 @@ public struct MainView: View {
             } else {
                 popupContentView.popupInteractionGestureRecognizer.isEnabled = true
             }
+        }
+
+        @objc private func handleBarPreviousTap() {
+            MyGoHaptics.impact(.light)
+            latestRepresentable?.app.player.previous()
         }
 
         @objc private func handleBarPlayPauseTap() {
@@ -4210,6 +4492,21 @@ public struct MainView: View {
         }
 
         // MARK: - UITabBarControllerDelegate
+
+        @available(iOS 18.0, *)
+        func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
+            let tabID = tabID(forPadTab: selectedTab)
+            if lastSelectedTabID == tabID && tabID == MainTabMapping.searchTabID {
+                NotificationCenter.default.post(name: .mygoFocusSearchField, object: nil)
+                return
+            }
+            lastSelectedTabID = tabID
+            MyGoHaptics.selection()
+            if latestRepresentable?.tabStore.selectedTab != tabID {
+                latestRepresentable?.tabStore.select(tabID)
+            }
+            syncTabSelectionAndContent()
+        }
 
         func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
             let idx = selectedIndex
@@ -4334,7 +4631,7 @@ public struct MainView: View {
             uiViewController.bind(representable: self)
         }
 
-        fileprivate func buildTabRootView(index: Int, isActive: Bool) -> AnyView {
+        fileprivate func buildTabRootView(index: Int, isActive: Bool, usesNativeSidebar: Bool = false) -> AnyView {
             let base: AnyView
             switch index {
             case 0: base = AnyView(HomeView())
@@ -4348,12 +4645,48 @@ public struct MainView: View {
                     .environmentObject(app)
                     .environment(\.mygoImageHeadersProvider, headersProvider)
                     .environment(\.mygoBottomOverlayInset, 12)
+                    .environment(\.mygoUsesNativeSidebar, usesNativeSidebar)
                     .environment(\.mygoReportVerticalScroll, onReportScroll)
                     .environment(\.mygoResetScrollTracker, onResetScroll)
                     .environment(\.mygoIsViewVisible, isActive)
                     .tint(MyGoTheme.color(for: accentPreset))
                     .preferredColorScheme(preferredScheme)
             )
+        }
+
+        fileprivate func buildSidebarChildView(titleKey: String, @ViewBuilder content: () -> AnyView) -> AnyView {
+            AnyView(
+                PadSidebarSectionHost(title: I18n.t(titleKey), content: content())
+                    .environmentObject(app)
+                    .environment(\.mygoImageHeadersProvider, headersProvider)
+                    .environment(\.mygoBottomOverlayInset, 12)
+                    .environment(\.mygoUsesNativeSidebar, true)
+                    .environment(\.mygoReportVerticalScroll, onReportScroll)
+                    .environment(\.mygoResetScrollTracker, onResetScroll)
+                    .environment(\.mygoIsViewVisible, true)
+                    .tint(MyGoTheme.color(for: accentPreset))
+                    .preferredColorScheme(preferredScheme)
+            )
+        }
+    }
+
+    private struct PadSidebarSectionHost: View {
+        let title: String
+        let content: AnyView
+        @State private var navPath: [NavigationTarget] = []
+
+        var body: some View {
+            NavigationStack(path: $navPath) {
+                content
+                    .navigationTitle(title)
+                    .navigationBarTitleDisplayMode(.large)
+                    .navigationDestination(for: NavigationTarget.self) { target in
+                        HomeView.buildDestination(for: target)
+                    }
+                    .environment(\.mygoNavigate) { target in
+                        navPath.append(target)
+                    }
+            }
         }
     }
     #endif

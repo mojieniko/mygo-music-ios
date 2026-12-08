@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mojieniko/mygo-music-ios">简体中文</a> | <b>English</b>
+  <a href="./README.md">简体中文</a> | <b>English</b>
 </p>
 
 <p align="center">
@@ -23,32 +23,58 @@
 
 ## Screenshots
 
+### iPhone (iOS 16 – 18)
+
 <p align="center">
-  <img src="./home.jpg" width="320" alt="Home">
-  <img src="./library.jpg" width="320" alt="Local Library">
-  <img src="./player.jpg" width="320" alt="Now Playing">
-  <img src="./lyrics.jpg" width="320" alt="Lyrics">
+  <img src="./docs/screenshots/ios18-home.jpg" width="205" alt="iPhone iOS 16–18 Home">
+  <img src="./docs/screenshots/ios18-player.jpg" width="205" alt="iPhone iOS 16–18 Now Playing">
+  <img src="./docs/screenshots/ios18-lyrics.jpg" width="205" alt="iPhone iOS 16–18 Synced Lyrics">
+  <img src="./docs/screenshots/ios18-stage.jpg" width="205" alt="iPhone iOS 16–18 Flow Stage">
 </p>
-<p align="center"><sub>iPhone Preview · Home, Local Library, Now Playing, and Lyrics</sub></p>
+<p align="center"><sub>iPhone (iOS 16 – 18) · Classic native tab bar, Home & album wall, Now Playing artwork view, bilingual synced lyrics, and Flow rhythmic lyric stage</sub></p>
+
+### iPhone (iOS 26+ · Liquid Glass)
+
+<p align="center">
+  <img src="./docs/screenshots/ios26-home.jpg" width="205" alt="iPhone iOS 26+ Liquid Glass Home">
+  <img src="./docs/screenshots/ios26-player.jpg" width="205" alt="iPhone iOS 26+ Now Playing">
+  <img src="./docs/screenshots/ios26-lyrics.jpg" width="205" alt="iPhone iOS 26+ Synced Lyrics">
+  <img src="./docs/screenshots/ios26-stage.jpg" width="205" alt="iPhone iOS 26+ Flow Stage">
+</p>
+<p align="center"><sub>iPhone (iOS 26+) · Native Liquid Glass floating tab bar, floating mini player bar, Now Playing artwork view, bilingual lyrics, and Flow rhythmic lyric stage</sub></p>
+
+### iPadOS (iPadOS 26+ · Widescreen Split & Liquid Glass)
+
+<p align="center">
+  <img src="./docs/screenshots/ipados-home.jpg" width="410" alt="iPadOS Landscape Dual-Card Home">
+  <img src="./docs/screenshots/ipados-player.jpg" width="410" alt="iPadOS Landscape Centered Now Playing">
+</p>
+<p align="center">
+  <img src="./docs/screenshots/ipados-lyrics.jpg" width="410" alt="iPadOS Landscape Split Synced Lyrics">
+  <img src="./docs/screenshots/ipados-stage.jpg" width="410" alt="iPadOS Landscape Split Flow Stage">
+</p>
+<p align="center"><sub>iPadOS (iPadOS 26+) · Native Liquid Glass sidebar, widescreen vinyl Hero, full-width 4-column albums & multi-column tracks, 3-control floating mini bar, 516pt artwork view, and 41%:59% split lyrics / 60pt Flow stage</sub></p>
 
 ## Key Features
 
-### Playback & Visual Experience
-- **Apple Music-Style Now Playing UI**: Full-screen album artwork view, soft adaptive artwork-tinted gradient backdrop, fluid cover-to-lyrics transitions, and high-stiffness spring physics for expanding and interactively dismissing to the mini player bar.
-- **Thoughtful Gestures & Navigation**: Swipe horizontally on the mini player bar to skip tracks, marquee scrolling for long titles, pull-to-refresh across artist/album/playlist pages, swipe actions on track rows, and multi-select batch operations.
-- **Synced Lyrics**: Line-by-line and word-by-word lyrics synchronization with translation alignment, instant scrub-to-seek calibration, and real-time Lock Screen lyrics display.
+### Dual-Generation Native UI & Apple Music-Style Motion
+- **System-Native Adaptation**: Built on native `UITabBarController` and `LNPopupController`, seamlessly supporting **iOS 16 – 18 classic tab bars**, **iOS 26+ Liquid Glass floating tab bars & mini player bars**, and **iPadOS 18/26 native `.tabSidebar`, aligned widescreen Home & details, 3-control mini player bar, and 41%:59% dual-pane split layouts**.
+- **1:1 Shared Artwork Transitions**: Full-screen album artwork view, soft adaptive artwork-tinted gradient backdrop, pure UIKit high-stiffness spring physics for 1:1 cover expand and interactive pull-to-dismiss transitions, and fluid cover-to-lyrics switching.
+- **Thoughtful Gestures & Smoothness**: Swipe horizontally on the mini player bar to skip directly to the next or previous track (preserving button/headphone 3-second rewind behavior), marquee scrolling for long titles, memory-only instant artwork rendering with async disk fallback, pull-to-refresh across browse pages, swipe actions, and multi-select batch operations.
+- **Bilingual Synced Lyrics & Rhythmic Stage**: High-refresh `LazyVStack` line-by-line and word-by-word lyrics synchronization with translation alignment, a built-in multi-style **60fps rhythmic lyric stage (Flow, etc.)**, instant scrub-to-seek calibration, real-time Lock Screen lyrics, and standalone `.translation.lrc` persistence for offline downloads.
 
-### High-Resolution Audio & Playback Controls
+### High-Resolution Audio & Reliable Streaming Cache
+- **Local Streaming Proxy Cache**: Built-in `AudioStreamProxy` supports simultaneous playback and caching with full HTTP 206 partial range resumption, EOF 416 handling, and strict write validation to prevent cache corruption.
 - **Transparent Audio Signal Path**: Dynamic lossless format badges (FLAC, MP3, WAV, AAC, M4A, etc.), real-time audio signal path inspection, and independent audio quality settings for Wi-Fi and Cellular networks.
-- **Complete Listening Capabilities**: Gapless playback, single-track and full-album offline downloads with background keep-alive, sleep timer, `.spokenAudio` podcast mode with resume-position memory, hot comments, and saving the current queue as a playlist.
+- **Complete Listening Capabilities**: Gapless playback, single-track and full-album offline downloads with background keep-alive, sleep timer, `.spokenAudio` podcast mode with resume-position memory, track-isolated hot comments, and saving the current queue as a playlist.
 
 ### Deep iOS / iPadOS Integration
 - **System Media Integration**: Full support for Dynamic Island, Lock Screen, and Control Center controls with tap-to-open app routing.
 - **Local Library & Files Integration**: Automatically scans shared folders in the iOS Files app and supports opening audio files or `.zip` plugin archives directly from other apps.
 - **System Shortcuts**: Spotlight search playback recovery, Home Screen Quick Actions, global external keyboard shortcuts (`⌘P`, `⌘←`, `⌘→`, `⌘F`), portrait lock on iPhone, and full multi-orientation support on iPad.
 
-### Plugin Ecosystem & Personalization
-- **Native Plugin Engine**: Powered by JavaScriptCore and compatible with the MyGo Music plugin ecosystem for custom streaming sources and web sign-in; available content depends entirely on user-installed plugins.
+### Modern Plugin Ecosystem & Personalization
+- **Native & TypeScript Plugin Engine**: Powered by JavaScriptCore with automatic TypeScript transpilation (supporting ESM default and aliased imports) and isolated web sign-in sessions for custom sources; available content depends entirely on user-installed plugins.
 - **Appearance Customization**: Light, Dark, and System appearance modes, 5 accent color presets, and one-tap alternate app icon switching (**MyGo Music / Apple Music**) inside **Settings → Appearance**.
 
 ## Download & Sideloading
